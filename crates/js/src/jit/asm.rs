@@ -26,6 +26,7 @@ pub type X = u8;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Cc {
+    O = 0,
     B = 2,
     AE = 3,
     E = 4,
@@ -150,6 +151,24 @@ impl Asm {
     pub fn store32(&mut self, m: M, s: R) {
         self.rm(0, false, &[0x89], s, m);
     }
+    /// The lower half with its sign.
+    pub fn signed32(&mut self, d: R, s: R) {
+        self.rr(0, true, &[0x63], d, s);
+    }
+    pub fn load_signed8(&mut self, d: R, m: M) {
+        self.rm(0, false, &[0x0f, 0xbe], d, m);
+    }
+    pub fn load_signed16(&mut self, d: R, m: M) {
+        self.rm(0, false, &[0x0f, 0xbf], d, m);
+    }
+    /// Stores the lowest byte, of a register from `r8` on.
+    pub fn store_low8(&mut self, m: M, s: R) {
+        self.rm(0, false, &[0x88], s, m);
+    }
+    /// Multiplies all 64 bits.
+    pub fn mul(&mut self, d: R, s: R) {
+        self.rr(0, true, &[0x0f, 0xaf], d, s);
+    }
     /// Stores 64 bits.
     pub fn store_int(&mut self, m: M, v: i32) {
         self.rm(0, true, &[0xc7], 0, m);
@@ -269,6 +288,11 @@ impl Asm {
         self.uses.push((self.code.len(), to));
         self.int(0);
     }
+    pub fn call(&mut self, to: Label) {
+        self.byte(0xe8);
+        self.uses.push((self.code.len(), to));
+        self.int(0);
+    }
     pub fn jmp_reg(&mut self, r: R) {
         self.rr(0, false, &[0xff], 4, r);
     }
@@ -291,6 +315,15 @@ impl Asm {
     }
     pub fn store_f64(&mut self, m: M, s: X) {
         self.rm(0xf2, false, &[0x0f, 0x11], s, m);
+    }
+    /// Loads a number of 32 bits.
+    pub fn load_f32(&mut self, d: X, m: M) {
+        self.xorps(d, d);
+        self.rm(0xf3, false, &[0x0f, 0x5a], d, m);
+    }
+    pub fn store_f32(&mut self, m: M, s: X) {
+        self.rr(0xf2, false, &[0x0f, 0x5a], s, s);
+        self.rm(0xf3, false, &[0x0f, 0x11], s, m);
     }
     /// `add`, `mul`, `sub`, `div` or `sqrt` (0x58, 0x59, 0x5c, 0x5e, 0x51).
     pub fn sse(&mut self, op: u8, d: X, s: X) {

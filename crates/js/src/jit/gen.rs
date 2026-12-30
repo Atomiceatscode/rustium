@@ -151,7 +151,112 @@ pub struct Output {
     pub quick: Option<usize>,
 }
 
+/// What is known of the integer that a register of the frame holds.
+#[derive(Clone, Copy)]
+struct Int {
+    r: Reg,
+    /// Where it is. With `whole` this has 64 bits, otherwise only the lower 32
+    /// count, which are those that operations on bits take.
+    at: R,
+    /// Whether the number is this integer (or -0 for 0), and its bounds.
+    whole: bool,
+    low: i64,
+    high: i64,
+}
+/// Stands for no register, as all is known.
+const NOWHERE: R = 0xff;
+/// The registers for integers. Rust's functions leave the last two alone.
+const INTS: [R; 4] = [R10, R11, RSI, RDI];
+const MOST: i64 = 1 << 53;
+const I32: (i64, i64) = (i32::MIN as i64, i32::MAX as i64);
+
+impl Int {
+    fn fixed(r: Reg, v: i64) -> Int {
+        Int { r, at: NOWHERE, whole: true, low: v, high: v }
+    }
+    /// The number if it is always the same.
+    fn value(&self) -> Option<i64> {
+        (self.at == NOWHERE).then_some(self.low)
+    }
+    /// The bounds of the lower 32 bits as a signed integer.
+    fn bounds(&self) -> (i64, i64) {
+        match self.value() {
+            Some(v) => (v as i32 as i64, v as i32 as i64),
+            None if self.whole && self.low >= I32.0 && self.high <= I32.1 => (self.low, self.high),
+            None => I32,
+        }
+    }
+}
+
+/// A number that may not fit 64 bits: from where to where, and the registers
+/// that it is in and goes to.
+struct Wide {
+    from: Label,
+    back: Label,
+    x: X,
+    to: R,
+}
+
+/// Where the parts of what typed arrays need are.
+#[derive(Clone, Copy)]
+struct Bytes {
+    /// The tag and the value of an `Option<usize>`.
+    some: i32,
+    value: i32,
+    /// The parts of an `Option<Vec<u8>>`.
+    vec: VecParts,
+}
+const BUFFER_KIND: i32 = 31;
+
+fn bytes_parts() -> Option<Bytes> {
+    static PARTS: std::sync::OnceLock<Option<Bytes>> = std::sync::OnceLock::new();
+    *PARTS.get_or_init(|| {
+        let some = [Some(9usize), Some(9)];
+        let mut v: Vec<u8> = Vec::with_capacity(77);
+        v.extend([0; 5]);
+        let (ptr, cap) = (v.as_ptr() as usize, v.capacity());
+        let v = Some(v);
+        let kind = Kind::Buffer(Box::new(Buffer::new(Vec::new(), None)));
+        let Kind::Buffer(b) = &kind else { return None };
+        let b = &raw const **b as usize;
+        if size_of::<Option<usize>>() != 16 || size_of::<Option<Vec<u8>>>() != 24 {
+            return None;
+        }
+        // SAFETY: all of these are words without padding, as far as they are
+        // looked at.
+        unsafe {
+            let some: [usize; 4] = std::mem::transmute(some);
+            let at = some.iter().position(|&w| w == 9)?;
+            let words: [usize; 3] = std::ptr::read((&raw const v).cast());
+            let find = |x: usize| words.iter().position(|&w| w == x).map(|i| i as i32 * 8);
+            let vec = VecParts { ptr: find(ptr)?, cap: find(cap)?, len: find(5)? };
+            let none: Option<Vec<u8>> = None;
+            let empty = std::ptr::read((&raw const none).cast::<u8>().add(vec.cap as usize).cast::<isize>());
+            let k = (&raw const kind).cast::<u8>();
+            let fits = at < 2 && some[1 - at] as u32 == 1 && empty < 0 && k.cast::<i32>().read() == BUFFER_KIND && k.add(8).cast::<usize>().read() == b;
+            fits.then_some(Bytes { some: 8 - at as i32 * 8, value: at as i32 * 8, vec })
+        }
+    })
+}
+
+extern "win64" fn to_int32(v: f64) -> i32 {
+    crate::number::to_int32(v)
+}
+
 struct Gen<'a> {
+    ops: &'a [Op],
+    /// See `flow::small`, for the current instruction, and `flow::joins`.
+    small: Set,
+    joins: Vec<bool>,
+    /// The integers at hand, the ones used last at the end.
+    ints: Vec<Int>,
+    /// The one that the current instruction writes.
+    result: Option<Int>,
+    wides: Vec<Wide>,
+    bytes: Bytes,
+    /// Code that several instructions use: `to_int32`, and loading and storing
+    /// elements of typed arrays.
+    parts: [Option<Label>; 3],
     asm: Asm,
     code: &'a Code,
     /// Where instructions start.
@@ -215,6 +320,8 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
         return None;
     }
     let known = flow::numbers(ops);
+    let small = flow::small(ops);
+    let joins = flow::joins(ops);
     let homes = flow::homes(ops, &known, 16 - HOMES as usize);
     let mut asm = Asm::default();
     // Nothing starts at 0, which stands for no code.
@@ -223,7 +330,10 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
     let (leave, handoff) = (asm.label(), asm.label());
     let known_now = Set::default();
     let vec = vec_parts()?;
-    let mut g = Gen { asm, code, places, homes, known: known_now, leave, slow: None, other: None, steps: false, after: known_now, handoff, vec };
+    let bytes = bytes_parts()?;
+    let mut held: Vec<Vec<Int>> = Vec::with_capacity(ops.len());
+    let (ints, result, wides, parts) = (Vec::new(), None, Vec::new(), [None; 3]);
+    let mut g = Gen { ops, small: known_now, joins, ints, result, wides, bytes, parts, asm, code, places, homes, known: known_now, leave, slow: None, other: None, steps: false, after: known_now, handoff, vec };
 
     let (mut left, mut others) = (Vec::new(), Vec::new());
     // Where the interpreter may come from elsewhere, or from the one before.
@@ -231,16 +341,28 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
     entered[0] = true;
     for (pc, op) in ops.iter().enumerate() {
         g.known = known[pc];
+        g.small = small[pc];
+        if g.joins[pc] {
+            g.ints.clear();
+        }
+        held.push(g.ints.clone());
         g.asm.bind(g.places[pc]);
         let calls = matches!(op, Op::Call { .. } | Op::New { .. } | Op::Super { .. } | Op::Return { .. });
         g.steps = has_step(op) || calls;
         g.after = known.get(pc + 1).copied().unwrap_or_default();
+        if calls {
+            g.ints.clear();
+        }
         if is_native(op) {
             g.op(vm, pc, op);
         } else {
             let l = g.slow();
             g.asm.jmp(l);
         }
+        let next = g.after;
+        flow::forget(op, |r| g.ints.retain(|i| i.r != r));
+        g.ints.extend(g.result.take());
+        g.ints.retain(|i| next.has(i.r));
         if let Op::Try { to, .. } = op {
             entered[*to as usize] = true;
         }
@@ -266,6 +388,9 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
             }
         }
         if flow::target(&ops[pc]).1 {
+            if let Some(ints) = held.get(pc + 1) {
+                g.regain(ints);
+            }
             g.asm.jmp(g.places[pc + 1]);
         }
     }
@@ -306,7 +431,7 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
         let back = pc > 0 && matches!(ops[pc - 1], Op::Call { .. } | Op::New { .. } | Op::Super { .. });
         if run[pc] >= if back || pc == 0 { 1 } else { 3 } && entered[pc] {
             entries[pc] = g.asm.code.len() as u32;
-            inside = g.enter(pc, &known[pc]);
+            inside = g.enter(pc, &known[pc], &held[pc]);
         }
     }
     let simple = code.rest.is_none() && code.arguments.is_none() && !code.is_async && !code.is_generator;
@@ -316,6 +441,7 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
         g.called(vm.stack.0.as_ptr() as usize);
         at
     });
+    g.shared();
     g.asm.finish();
     Some(Output { bytes: g.asm.code, entries, inside, quick })
 }
@@ -398,7 +524,7 @@ impl Gen<'_> {
 
     /// Starts at an instruction, unless what is known there is not so. Gives
     /// the length of the part that is only for coming from the interpreter.
-    fn enter(&mut self, pc: usize, known: &Set) -> usize {
+    fn enter(&mut self, pc: usize, known: &Set, ints: &[Int]) -> usize {
         let start = self.asm.code.len();
         for r in [RBX, RBP, R12, R13, R14, R15] {
             self.asm.push(r);
@@ -418,6 +544,7 @@ impl Gen<'_> {
         self.asm.load(VM, M(RDI, offset_of!(Entry, vm) as i32));
         self.asm.load(CACHES, M(RDI, offset_of!(Entry, caches) as i32));
         self.places_of(RDI);
+        self.regain(ints);
         self.asm.jmp(self.places[pc]);
         self.asm.bind(fail);
         self.asm.int32(RAX, pc as u32);
@@ -499,6 +626,256 @@ impl Gen<'_> {
     fn call(&mut self, f: usize) {
         self.asm.int64(RAX, f as u64);
         self.asm.call_reg(RAX);
+        self.ints.retain(|i| !matches!(i.at, R10 | R11));
+    }
+
+    // ---- integers ------------------------------------------------------
+
+    /// Puts integers where they are expected to be.
+    fn regain(&mut self, ints: &[Int]) {
+        let mut done = 0u16;
+        for i in ints {
+            if i.at != NOWHERE && done >> i.at & 1 == 0 {
+                done |= 1 << i.at;
+                self.asm.load_f64(1, payload(i.r));
+                self.convert(1, i.at, i.whole);
+            }
+        }
+    }
+    fn convert(&mut self, x: X, to: R, whole: bool) {
+        self.asm.to_int(to, x);
+        if !whole {
+            // The one that stands for all that do not fit is the least.
+            let (from, back) = (self.asm.label(), self.asm.label());
+            self.asm.alu_int(CMP, true, to, 1);
+            self.asm.jcc(Cc::O, from);
+            self.asm.bind(back);
+            self.wides.push(Wide { from, back, x, to });
+        }
+    }
+    /// A register for an integer, but not the one used last.
+    fn room(&mut self) -> R {
+        if let Some(&at) = INTS.iter().find(|&&at| self.ints.iter().all(|i| i.at != at)) {
+            return at;
+        }
+        let held = || self.ints.iter().filter(|i| i.at != NOWHERE);
+        let last = held().last().map_or(NOWHERE, |i| i.at);
+        let at = held().find(|i| i.at != last).map_or(R10, |i| i.at);
+        self.ints.retain(|i| i.at != at);
+        at
+    }
+    fn held(&mut self, r: Reg) -> Option<Int> {
+        let i = self.ints.iter().position(|i| i.r == r)?;
+        let int = self.ints.remove(i);
+        self.ints.push(int);
+        Some(int)
+    }
+    /// The integer in a register that has to be a number.
+    fn int(&mut self, r: Reg) -> Int {
+        if let Some(i) = self.held(r) {
+            return i;
+        }
+        let x = self.num(r, 1);
+        let (at, whole) = (self.room(), self.small.has(r));
+        self.convert(x, at, whole);
+        let int = Int { r, at, whole, low: I32.0, high: I32.1 };
+        self.ints.push(int);
+        int
+    }
+    /// The integer in a register if there is nothing to check for that.
+    fn whole(&mut self, r: Reg) -> Option<Int> {
+        if self.known.has(r) && self.small.has(r) {
+            return Some(self.int(r));
+        }
+        self.held(r).filter(|i| i.whole)
+    }
+    fn put(&mut self, to: R, i: Int) {
+        match i.value() {
+            Some(v) => self.asm.int64(to, v as u64),
+            None => self.asm.mov(to, i.at),
+        }
+    }
+    /// Says that `d` is the integer in `rax`.
+    fn made(&mut self, d: Reg, (low, high): (i64, i64)) {
+        let at = self.room();
+        self.asm.mov(at, RAX);
+        self.result = Some(Int { r: d, at, whole: true, low, high });
+    }
+    /// Keeps the result of arithmetic with integers, too, if that is of use.
+    fn track(&mut self, op: u8, d: Reg, a: Reg, b: Result<Reg, i64>, pc: usize) {
+        if !flow::wanted(self.ops, &self.joins, pc, d, 3) {
+            return;
+        }
+        let Some(x) = self.whole(a) else { return };
+        let y = match b {
+            Ok(b) => match self.whole(b) {
+                Some(y) => y,
+                None => return,
+            },
+            Err(v) => Int::fixed(0, v),
+        };
+        let all = [(x.low, y.low), (x.low, y.high), (x.high, y.low), (x.high, y.high)].map(|(x, y)| match op {
+            0x58 => x as i128 + y as i128,
+            0x5c => x as i128 - y as i128,
+            _ => x as i128 * y as i128,
+        });
+        let (low, high) = (all.into_iter().min().unwrap_or(0), all.into_iter().max().unwrap_or(0));
+        if low < -MOST as i128 || high > MOST as i128 {
+            return;
+        }
+        let (low, high) = (low as i64, high as i64);
+        if low == high {
+            if low == 0 && op == 0x59 {
+                return;
+            }
+            self.result = Some(Int::fixed(d, low));
+            return;
+        }
+        self.put(RAX, x);
+        self.put(RCX, y);
+        match op {
+            0x58 => self.asm.alu(PLUS, true, RAX, RCX),
+            0x5c => self.asm.alu(MINUS, true, RAX, RCX),
+            _ => self.asm.mul(RAX, RCX),
+        }
+        self.made(d, (low, high));
+    }
+
+    /// Writes the code that instructions share.
+    fn shared(&mut self) {
+        for w in std::mem::take(&mut self.wides) {
+            let part = self.part(0);
+            self.asm.bind(w.from);
+            self.asm.store_f64(LOCAL, w.x);
+            self.asm.call(part);
+            self.asm.signed32(w.to, RAX);
+            self.asm.load_f64(w.x, LOCAL);
+            self.asm.jmp(w.back);
+        }
+        if let Some(l) = self.parts[0] {
+            self.asm.bind(l);
+            self.asm.alu_int(MINUS, true, RSP, 88);
+            let saved = [RCX, RDX, R8, R9, R10, R11];
+            for (i, r) in saved.into_iter().enumerate() {
+                self.asm.store(M(RSP, 32 + i as i32 * 8), r);
+            }
+            self.asm.load_f64(0, M(RSP, LOCAL.1 + 96));
+            self.call(to_int32 as *const () as usize);
+            for (i, r) in saved.into_iter().enumerate() {
+                self.asm.load(r, M(RSP, 32 + i as i32 * 8));
+            }
+            self.asm.alu_int(PLUS, true, RSP, 88);
+            self.asm.ret();
+        }
+        for write in [false, true] {
+            if let Some(l) = self.parts[1 + write as usize] {
+                self.asm.bind(l);
+                self.typed_part(write);
+            }
+        }
+    }
+    fn part(&mut self, i: usize) -> Label {
+        let asm = &mut self.asm;
+        *self.parts[i].get_or_insert_with(|| asm.label())
+    }
+
+    /// Loads the element `rcx` of the typed array at `rax`, whose number is in
+    /// `rdx`, to `xmm0`, or stores `xmm3` there. Gives whether it did in `eax`.
+    fn typed_part(&mut self, write: bool) {
+        use crate::heap::ElemType::*;
+        let fail = self.asm.label();
+        let (b, at) = (self.bytes, |x: usize| x as i32);
+        self.asm.mov(R8, RCX);
+        self.asm.load(R9, M(RAX, KIND + 8));
+        let len = at(offset_of!(TypedArray, len));
+        self.asm.alu_mem_int(CMP, false, M(R9, len + b.some), 1);
+        self.asm.jcc(Cc::NE, fail);
+        self.asm.alu_mem(CMP, true, R8, M(R9, len + b.value));
+        self.asm.jcc(Cc::AE, fail);
+        self.asm.load32(RAX, M(R9, at(offset_of!(TypedArray, buffer))));
+        self.object_at(RAX);
+        self.asm.alu_mem_int(CMP, false, M(RAX, KIND), BUFFER_KIND);
+        self.asm.jcc(Cc::NE, fail);
+        self.asm.load(RAX, M(RAX, KIND + 8));
+        self.asm.alu_mem_int(CMP, false, M(RAX, at(offset_of!(Buffer, max)) + b.some), 0);
+        self.asm.jcc(Cc::NE, fail);
+        if write {
+            self.asm.is_zero8(M(RAX, at(offset_of!(Buffer, fixed))));
+            self.asm.jcc(Cc::NE, fail);
+        }
+        let data = at(offset_of!(Buffer, data));
+        // A detached one has no capacity that a vector could have.
+        self.asm.alu_mem_int(CMP, true, M(RAX, data + b.vec.cap), 0);
+        self.asm.jcc(Cc::S, fail);
+        let types = [U8, F32, I32, U16, F64, U32, I16, I8, U8Clamped];
+        let types = if write { &types[..8] } else { &types[..] };
+        self.asm.load8(RCX, M(R9, at(offset_of!(TypedArray, ty))));
+        let places: Vec<Label> = types.iter().map(|_| self.asm.label()).collect();
+        for (&ty, &l) in types.iter().zip(&places) {
+            self.asm.alu_int(CMP, false, RCX, ty as i32);
+            self.asm.jcc(Cc::E, l);
+        }
+        self.asm.jmp(fail);
+        for (&ty, l) in types.iter().zip(places) {
+            self.asm.bind(l);
+            let size = ty.size() as i32;
+            if size > 1 {
+                self.asm.shift_int(LEFT, true, R8, size.trailing_zeros() as u8);
+            }
+            self.asm.alu_mem(PLUS, true, R8, M(R9, at(offset_of!(TypedArray, offset))));
+            self.asm.lea(RCX, M(R8, size));
+            self.asm.alu_mem(CMP, true, RCX, M(RAX, data + b.vec.len));
+            self.asm.jcc(Cc::A, fail);
+            self.asm.alu_mem(PLUS, true, R8, M(RAX, data + b.vec.ptr));
+            let m = M(R8, 0);
+            if write {
+                if !matches!(ty, F32 | F64) {
+                    self.asm.to_int(R9, 3);
+                    self.asm.alu_int(CMP, true, R9, 1);
+                    self.asm.jcc(Cc::O, fail);
+                }
+                match ty {
+                    F64 => self.asm.store_f64(m, 3),
+                    F32 => self.asm.store_f32(m, 3),
+                    I32 | U32 => self.asm.store32(m, R9),
+                    I16 | U16 => self.asm.store16(m, R9),
+                    _ => self.asm.store_low8(m, R9),
+                }
+            } else {
+                match ty {
+                    F64 => self.asm.load_f64(0, m),
+                    F32 => self.asm.load_f32(0, m),
+                    I32 | U32 => self.asm.load32(RCX, m),
+                    I16 => self.asm.load_signed16(RCX, m),
+                    U16 => self.asm.load16(RCX, m),
+                    I8 => self.asm.load_signed8(RCX, m),
+                    _ => self.asm.load8(RCX, m),
+                }
+                if !matches!(ty, F32 | F64) {
+                    self.asm.from_int(ty == U32, 0, RCX);
+                }
+            }
+            self.asm.int32(RAX, 1);
+            self.asm.ret();
+        }
+        // All else takes longer. The arguments are in `rdx`, and in memory.
+        self.asm.bind(fail);
+        self.asm.alu_int(MINUS, true, RSP, 56);
+        self.asm.store(M(RSP, 40), R10);
+        self.asm.store(M(RSP, 48), R11);
+        self.asm.mov(RCX, VM);
+        self.asm.load(R8, M(RSP, LOCAL.1 + 64));
+        if !write {
+            self.asm.lea(R9, M(RSP, 32));
+        }
+        self.call(if write { typed_store as *const () as usize } else { typed_load as *const () as usize });
+        if !write {
+            self.asm.load_f64(0, M(RSP, 32));
+        }
+        self.asm.load(R10, M(RSP, 40));
+        self.asm.load(R11, M(RSP, 48));
+        self.asm.alu_int(PLUS, true, RSP, 56);
+        self.asm.ret();
     }
 
     // ---- numbers -------------------------------------------------------
@@ -516,39 +893,104 @@ impl Gen<'_> {
         self.load_const(0, v);
         self.set_num(d, 0);
     }
-    fn plus(&mut self, d: Reg, s: Reg, by: f64) {
+    fn plus(&mut self, pc: usize, d: Reg, s: Reg, by: i64) {
+        self.track(0x58, d, s, Err(by), pc);
         let x = self.num(s, 1);
-        self.load_const(0, by);
+        self.load_const(0, by as f64);
         self.asm.sse(0x58, 0, x);
         self.set_num(d, 0);
     }
-    fn arith(&mut self, op: u8, d: Reg, a: Reg, b: Reg) {
+    fn arith(&mut self, pc: usize, op: u8, d: Reg, a: Reg, b: Reg) {
+        if op != 0x5e {
+            self.track(op, d, a, Ok(b), pc);
+        }
         let x = self.num(a, 1);
         let y = self.num(b, 2);
         self.asm.movaps(0, x);
         self.asm.sse(op, 0, y);
         self.set_num(d, 0);
     }
-    /// A number as an integer, of which the lower 32 bits count.
-    fn int(&mut self, r: Reg, to: R) {
-        let x = self.num(r, 1);
-        let slow = self.slow();
-        self.asm.to_int(to, x);
-        // This one stands for all that do not fit.
-        self.asm.int64(R9, 1 << 63);
-        self.asm.alu(CMP, true, to, R9);
-        self.asm.jcc(Cc::E, slow);
+    /// An operation on bits, by its number in `Asm::alu`.
+    fn bits(&mut self, op: u8, d: Reg, a: Reg, b: Reg) {
+        let (mut x, mut y) = (self.int(a), self.int(b));
+        if x.value().is_some() {
+            std::mem::swap(&mut x, &mut y);
+        }
+        let ((l, h), (m, i)) = (x.bounds(), y.bounds());
+        let bounds = match op {
+            AND if l >= 0 && m >= 0 => (0, h.min(i)),
+            AND if l >= 0 => (0, h),
+            AND if m >= 0 => (0, i),
+            OR | XOR if l >= 0 && m >= 0 => (0, (h.max(i) as u64 + 1).next_power_of_two() as i64 - 1),
+            _ => I32,
+        };
+        self.put(RAX, x);
+        match y.value() {
+            Some(v) => self.asm.alu_int(op, false, RAX, v as i32),
+            None => self.asm.alu(op, false, RAX, y.at),
+        }
+        self.bits_made(d, bounds);
     }
-    /// An operation on `eax` and `ecx`.
-    fn bits(&mut self, d: Reg, a: Reg, b: Reg, f: impl FnOnce(&mut Asm)) {
-        self.int(a, RAX);
-        self.int(b, RCX);
-        f(&mut self.asm);
+    /// The result of an operation on bits is in `eax`.
+    fn bits_made(&mut self, d: Reg, bounds: (i64, i64)) {
+        self.asm.signed32(RAX, RAX);
         self.asm.from_int(false, 0, RAX);
         self.set_num(d, 0);
+        self.made(d, bounds);
+    }
+    fn shift(&mut self, op: u8, d: Reg, a: Reg, b: Reg) {
+        let (x, y) = (self.int(a), self.int(b));
+        let (l, h) = x.bounds();
+        let by = y.value().map(|v| v as u8 & 31);
+        self.put(RAX, x);
+        match by {
+            Some(0) => {}
+            Some(by) => self.asm.shift_int(op, false, RAX, by),
+            None => {
+                self.put(RCX, y);
+                self.asm.shift(op, RAX);
+            }
+        }
+        let by = by.map(|by| by as i64);
+        if op != RIGHT {
+            let bounds = match by {
+                Some(by) if op == SIGNED => (l >> by, h >> by),
+                Some(by) if l << by >= I32.0 && h << by <= I32.1 => (l << by, h << by),
+                _ => I32,
+            };
+            return self.bits_made(d, bounds);
+        }
+        // A shift by nothing may leave the upper half as it was.
+        self.asm.mov32(RAX, RAX);
+        self.asm.from_int(true, 0, RAX);
+        self.set_num(d, 0);
+        let bounds = match by {
+            Some(by) if l >= 0 => (l >> by, h >> by),
+            Some(by) => (0, u32::MAX as i64 >> by),
+            None => (0, u32::MAX as i64),
+        };
+        self.made(d, bounds);
     }
     /// The remainder of integers, the first of which is not negative.
     fn remainder(&mut self, d: Reg, a: Reg, b: Reg) {
+        if let (Some(i), Some(j)) = (self.whole(a), self.whole(b)) {
+            // What is not below 0 is not -0 either.
+            if i.low >= 0 && i.high <= u32::MAX as i64 && j.low > 0 && j.high <= u32::MAX as i64 {
+                self.put(RAX, i);
+                match j.value() {
+                    Some(v) if v & (v - 1) == 0 => self.asm.alu_int(AND, false, RAX, (v - 1) as i32),
+                    _ => {
+                        self.put(RCX, j);
+                        self.asm.int32(RDX, 0);
+                        self.asm.div32(RCX);
+                        self.asm.mov32(RAX, RDX);
+                    }
+                }
+                self.asm.from_int(true, 0, RAX);
+                self.set_num(d, 0);
+                return self.made(d, (0, i.high.min(j.high - 1)));
+            }
+        }
         let x = self.num(a, 1);
         let y = self.num(b, 2);
         let slow = self.slow();
@@ -575,7 +1017,21 @@ impl Gen<'_> {
     fn index(&mut self, k: Reg) {
         let slow = self.slow();
         let x = if self.known.has(k) {
-            self.num(k, 1)
+            let i = self.int(k);
+            self.put(RCX, i);
+            if !i.whole {
+                let x = self.num(k, 1);
+                self.asm.from_int(true, 0, RCX);
+                self.asm.ucomisd(0, x);
+                self.asm.jcc(Cc::NE, slow);
+                self.asm.jcc(Cc::P, slow);
+            }
+            if !i.whole || i.low < 0 || i.high > I32.1 {
+                self.asm.mov(RAX, RCX);
+                self.asm.shift_int(RIGHT, true, RAX, 31);
+                self.asm.jcc(Cc::NE, slow);
+            }
+            return;
         } else {
             // Names are as usual here, so it doesn't count as a number later.
             self.asm.alu_mem_int(CMP, true, tag(k), NUM);
@@ -1129,14 +1585,17 @@ impl Gen<'_> {
         self.asm.mov(RDX, RCX);
         typed
     }
-    /// Goes on with typed arrays, with the first arguments of a call.
-    fn typed(&mut self, o: Reg) {
+    /// Goes on with typed arrays, in the part of the code for them.
+    fn typed(&mut self, o: Reg, write: bool) {
         let slow = self.slow();
         self.asm.alu_mem_int(CMP, false, M(RAX, KIND), TYPED_KIND);
         self.asm.jcc(Cc::NE, slow);
-        self.asm.mov(R8, RCX);
-        self.asm.mov(RCX, VM);
         self.asm.load32(RDX, payload(o));
+        self.asm.store(LOCAL, RCX);
+        let part = self.part(1 + write as usize);
+        self.asm.call(part);
+        self.asm.test(false, RAX, RAX);
+        self.asm.jcc(Cc::E, slow);
     }
 
     /// The next element of an array that is walked by index, after which it
@@ -1179,6 +1638,7 @@ impl Gen<'_> {
             Op::Call { d, f, n } => self.call_op(pc, d, f, n),
             Op::Return { s } => self.return_op(vm.stack.0.as_ptr() as usize, s),
             Op::Move { d, s } => {
+                self.result = self.held(s).map(|i| Int { r: d, ..i });
                 if self.known.has(s) {
                     let x = self.num(s, 0);
                     self.set_num(d, x);
@@ -1193,8 +1653,17 @@ impl Gen<'_> {
                 self.asm.store_int(tag(d), BOOL);
                 self.asm.store_int(payload(d), v as i32);
             }
-            Op::Int { d, v } => self.constant(d, v as f64),
-            Op::Num { d, i } => self.constant(d, self.code.nums[i as usize]),
+            Op::Int { d, v } => {
+                self.constant(d, v as f64);
+                self.result = Some(Int::fixed(d, v as i64));
+            }
+            Op::Num { d, i } => {
+                let v = self.code.nums[i as usize];
+                self.constant(d, v);
+                if v == v.trunc() && (v != 0.0 || v.is_sign_positive()) && v.abs() <= MOST as f64 {
+                    self.result = Some(Int::fixed(d, v as i64));
+                }
+            }
             Op::Str { d, a } => match vm.atom_value(a) {
                 Value::Str(s) => {
                     self.asm.store_int(tag(d), STR);
@@ -1229,7 +1698,7 @@ impl Gen<'_> {
             }
             Op::GetGlobal { d, c, .. } | Op::GetGlobalOr { d, c, .. } => self.global(d, c),
 
-            Op::Add { d, a, b } => self.arith(0x58, d, a, b),
+            Op::Add { d, a, b } => self.arith(pc, 0x58, d, a, b),
             Op::AddAny { d, a, b } => {
                 let slow = self.slow();
                 for r in [a, b] {
@@ -1244,29 +1713,21 @@ impl Gen<'_> {
                 self.asm.store_int(tag(d), NUM);
                 self.asm.store_f64(payload(d), 0);
             }
-            Op::Sub { d, a, b } => self.arith(0x5c, d, a, b),
-            Op::Mul { d, a, b } => self.arith(0x59, d, a, b),
-            Op::Div { d, a, b } => self.arith(0x5e, d, a, b),
+            Op::Sub { d, a, b } => self.arith(pc, 0x5c, d, a, b),
+            Op::Mul { d, a, b } => self.arith(pc, 0x59, d, a, b),
+            Op::Div { d, a, b } => self.arith(pc, 0x5e, d, a, b),
             Op::Mod { d, a, b } => self.remainder(d, a, b),
-            Op::Shl { d, a, b } => self.bits(d, a, b, |c| c.shift(LEFT, RAX)),
-            Op::Shr { d, a, b } => self.bits(d, a, b, |c| c.shift(SIGNED, RAX)),
-            Op::UShr { d, a, b } => {
-                self.int(a, RAX);
-                self.int(b, RCX);
-                self.asm.shift(RIGHT, RAX);
-                // A shift by nothing leaves the upper half as it was.
-                self.asm.mov32(RAX, RAX);
-                self.asm.from_int(true, 0, RAX);
-                self.set_num(d, 0);
-            }
-            Op::And { d, a, b } => self.bits(d, a, b, |c| c.alu(AND, false, RAX, RCX)),
-            Op::Or { d, a, b } => self.bits(d, a, b, |c| c.alu(OR, false, RAX, RCX)),
-            Op::Xor { d, a, b } => self.bits(d, a, b, |c| c.alu(XOR, false, RAX, RCX)),
+            Op::Shl { d, a, b } => self.shift(LEFT, d, a, b),
+            Op::Shr { d, a, b } => self.shift(SIGNED, d, a, b),
+            Op::UShr { d, a, b } => self.shift(RIGHT, d, a, b),
+            Op::And { d, a, b } => self.bits(AND, d, a, b),
+            Op::Or { d, a, b } => self.bits(OR, d, a, b),
+            Op::Xor { d, a, b } => self.bits(XOR, d, a, b),
             Op::BitNot { d, s } => {
-                self.int(s, RAX);
+                let i = self.int(s);
+                self.put(RAX, i);
                 self.asm.alu_int(XOR, false, RAX, -1);
-                self.asm.from_int(false, 0, RAX);
-                self.set_num(d, 0);
+                self.bits_made(d, I32);
             }
             Op::Lt { d, a, b } => self.compare_set(0, d, a, b),
             Op::Le { d, a, b } => self.compare_set(1, d, a, b),
@@ -1288,9 +1749,9 @@ impl Gen<'_> {
                 }
                 self.set_bool(d, RAX);
             }
-            Op::AddInt { d, a, v } => self.plus(d, a, v as f64),
-            Op::Inc { d, s } => self.plus(d, s, 1.0),
-            Op::Dec { d, s } => self.plus(d, s, -1.0),
+            Op::AddInt { d, a, v } => self.plus(pc, d, a, v as i64),
+            Op::Inc { d, s } => self.plus(pc, d, s, 1),
+            Op::Dec { d, s } => self.plus(pc, d, s, -1),
             Op::Plus { d, s } if !self.known.has(s) => {
                 let slow = self.slow();
                 self.asm.alu_mem_int(CMP, true, tag(s), NUM);
@@ -1299,6 +1760,7 @@ impl Gen<'_> {
                 self.set_num(d, 0);
             }
             Op::ToNumeric { d, s } | Op::Plus { d, s } => {
+                self.result = self.held(s).map(|i| Int { r: d, ..i });
                 let x = self.num(s, 0);
                 self.set_num(d, x);
             }
@@ -1373,18 +1835,12 @@ impl Gen<'_> {
                 self.add_slot(c, s);
             }
             Op::GetElem { d, o, k } => {
-                let slow = self.slow();
                 let end = self.asm.label();
                 let typed = self.element(o, k, false);
                 self.copy_full(d, M(RDX, 0));
                 self.asm.jmp(end);
                 self.asm.bind(typed);
-                self.typed(o);
-                self.asm.lea(R9, LOCAL);
-                self.call(typed_load as *const () as usize);
-                self.asm.test(false, RAX, RAX);
-                self.asm.jcc(Cc::E, slow);
-                self.asm.load_f64(0, LOCAL);
+                self.typed(o, false);
                 self.asm.store_int(tag(d), NUM);
                 self.asm.store_f64(payload(d), 0);
                 self.asm.bind(end);
@@ -1400,11 +1856,8 @@ impl Gen<'_> {
                 self.asm.bind(typed);
                 self.asm.alu_mem_int(CMP, true, tag(s), NUM);
                 self.asm.jcc(Cc::NE, slow);
-                self.typed(o);
                 self.asm.load_f64(3, payload(s));
-                self.call(typed_store as *const () as usize);
-                self.asm.test(false, RAX, RAX);
-                self.asm.jcc(Cc::E, slow);
+                self.typed(o, true);
                 self.asm.bind(end);
             }
             Op::IterNext { to, .. } | Op::ForInNext { to, .. } | Op::JumpAny { to } => {

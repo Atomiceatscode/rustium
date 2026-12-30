@@ -192,6 +192,106 @@ pub fn after(op: &Op, mut known: Set) -> Set {
 
 /// The registers known to be numbers before each instruction.
 pub fn numbers(ops: &[Op]) -> Vec<Set> {
+    spread(ops, after)
+}
+
+/// Those that are integers of 32 bits if they are numbers.
+pub fn small(ops: &[Op]) -> Vec<Set> {
+    spread(ops, |op, mut small| {
+        if let Op::Move { d, s } = *op {
+            small.set(d, small.has(s));
+            return small;
+        }
+        forget(op, |r| small.set(r, false));
+        if let Op::Int { d, .. }
+        | Op::Shl { d, .. }
+        | Op::Shr { d, .. }
+        | Op::And { d, .. }
+        | Op::Or { d, .. }
+        | Op::Xor { d, .. }
+        | Op::BitNot { d, .. } = *op
+        {
+            small.set(d, true);
+        }
+        small
+    })
+}
+
+/// The registers an instruction writes.
+pub fn forget(op: &Op, mut f: impl FnMut(Reg)) {
+    if let Op::Move { d, .. } = *op {
+        return f(d);
+    }
+    if let Op::Call { f: first, .. } | Op::New { f: first, .. } | Op::Super { f: first, .. } = *op {
+        (first..MOST as u16).for_each(&mut f);
+    }
+    let facts = facts(op);
+    if let Some((d, _)) = facts.write {
+        (0..facts.more).for_each(|i| f(d + i));
+    }
+}
+
+/// Where something else than the instruction before leads to.
+pub fn joins(ops: &[Op]) -> Vec<bool> {
+    let mut joins = vec![false; ops.len() + 1];
+    joins[0] = true;
+    for (i, op) in ops.iter().enumerate() {
+        let (to, next) = target(op);
+        if let Op::Try { to, .. } = op {
+            joins[*to as usize] = true;
+        }
+        if let Some(to) = to {
+            joins[to as usize] = true;
+        }
+        joins[i + 1] |= !next;
+    }
+    joins
+}
+
+/// Whether the integer that instruction `i` writes to `d` gets used as one
+/// soon.
+pub fn wanted(ops: &[Op], joins: &[bool], i: usize, d: Reg, deep: u8) -> bool {
+    for j in i + 1..ops.len().min(i + 24) {
+        if joins[j] {
+            return false;
+        }
+        match ops[j] {
+            Op::Shl { a, b, .. }
+            | Op::Shr { a, b, .. }
+            | Op::UShr { a, b, .. }
+            | Op::And { a, b, .. }
+            | Op::Or { a, b, .. }
+            | Op::Xor { a, b, .. }
+            | Op::Mod { a, b, .. }
+                if a == d || b == d =>
+            {
+                return true
+            }
+            Op::BitNot { s, .. } if s == d => return true,
+            Op::GetElem { k, .. } | Op::SetElem { k, .. } if k == d => return true,
+            Op::Add { d: to, a, b } | Op::Sub { d: to, a, b } | Op::Mul { d: to, a, b } if deep > 0 && (a == d || b == d) => {
+                if wanted(ops, joins, j, to, deep - 1) {
+                    return true;
+                }
+            }
+            Op::AddInt { d: to, a: s, .. } | Op::Inc { d: to, s } | Op::Dec { d: to, s } | Op::Move { d: to, s } if deep > 0 && s == d => {
+                if wanted(ops, joins, j, to, deep - 1) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        let mut gone = false;
+        forget(&ops[j], |r| gone |= r == d);
+        if gone {
+            return false;
+        }
+    }
+    false
+}
+
+/// What holds before each instruction, by what each one does to that.
+fn spread(ops: &[Op], after: impl Fn(&Op, Set) -> Set) -> Vec<Set> {
     let mut known = vec![Set::ALL; ops.len()];
     let mut seen = vec![false; ops.len()];
     let mut todo = vec![0usize];
