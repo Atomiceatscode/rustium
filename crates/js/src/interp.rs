@@ -744,6 +744,12 @@ impl Vm {
                         safe_point!();
                         set!(d, Value::Obj(self.array_for(n as usize)));
                     }
+                    Op::ArrayOf { d, s, n } => {
+                        safe_point!();
+                        let at = base + s as usize;
+                        let v = self.array_of(at, n as usize);
+                        set!(d, v);
+                    }
                     Op::Push { o, s } => self.push_elem(r!(o), r!(s)),
                     Op::PushHole { o } => self.push_elem(r!(o), Value::Empty),
                     Op::Spread { o, s } => {

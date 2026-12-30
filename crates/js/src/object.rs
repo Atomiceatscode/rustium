@@ -204,6 +204,18 @@ impl Vm {
         o
     }
 
+    /// An array of some values on the stack.
+    pub(crate) fn array_of(&mut self, at: usize, n: usize) -> Value {
+        self.heap.allocated += n * 16;
+        let o = self.heap.new_obj(self.array_shape, Kind::Array { len: n as u32, fixed: false });
+        let l = &self.stack[at..at + n];
+        match &mut self.heap.objs[o.i()].elems {
+            Elems::Dense(v) if v.is_empty() => v.extend(l.iter().map(Value::solid)),
+            e => *e = Elems::Dense(l.to_vec()),
+        }
+        Value::Obj(o)
+    }
+
     /// An empty array with room for some elements.
     pub fn array_for(&mut self, n: usize) -> ObjId {
         let o = self.heap.new_obj(self.array_shape, Kind::Array { len: 0, fixed: false });

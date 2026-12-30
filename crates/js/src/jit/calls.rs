@@ -215,6 +215,7 @@ pub fn has_step(op: &Op) -> bool {
             | EndTry
             | Object { .. }
             | Array { .. }
+            | ArrayOf { .. }
             | Push { .. }
             | Closure { .. }
             | PushEnv { .. }
@@ -282,6 +283,19 @@ fn kind(op: &Op) -> u8 {
         Op::Join { .. } => 21,
         Op::ToPart { .. } => 22,
         Op::Unpack { .. } => 23,
+        Op::SetGlobal { .. } => 24,
+        Op::GetGlobal { .. } => 25,
+        Op::InstanceOf { .. } => 26,
+        Op::GetPrivate { .. } => 27,
+        Op::SetPrivate { .. } => 28,
+        Op::In { .. } => 29,
+        Op::CallSpread { .. } => 30,
+        Op::InitFields { .. } => 31,
+        Op::CheckReturn { .. } => 32,
+        Op::CheckObjectCoercible { .. } => 33,
+        Op::ArrayOf { .. } => 36,
+        Op::DeleteProp { .. } => 34,
+        Op::InitElem { .. } => 35,
         _ => 0,
     }
 }
@@ -311,6 +325,19 @@ pub fn step_of(op: &Op) -> usize {
         21 => step::<21>,
         22 => step::<22>,
         23 => step::<23>,
+        24 => step::<24>,
+        25 => step::<25>,
+        26 => step::<26>,
+        27 => step::<27>,
+        28 => step::<28>,
+        29 => step::<29>,
+        30 => step::<30>,
+        31 => step::<31>,
+        32 => step::<32>,
+        33 => step::<33>,
+        34 => step::<34>,
+        35 => step::<35>,
+        36 => step::<36>,
         _ => step::<0>,
     };
     f as usize
@@ -549,6 +576,7 @@ fn one<const K: u8>(vm: &mut Vm, code: &Code, base: usize, pc: usize) -> Result<
         }
         Op::Object { d } => (d, Value::Obj(vm.new_object())),
         Op::Array { d, n } => (d, Value::Obj(vm.array_for(n as usize))),
+        Op::ArrayOf { d, s, n } => (d, vm.array_of(base + s as usize, n as usize)),
         Op::Push { o, s } => {
             vm.push_elem(r(vm, o), r(vm, s));
             return Ok(After::Next);

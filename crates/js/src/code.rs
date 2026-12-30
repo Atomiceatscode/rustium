@@ -162,6 +162,8 @@ pub enum Op {
 
     Object { d: Reg },
     Array { d: Reg, n: u32 },
+    /// An array of what is in some registers.
+    ArrayOf { d: Reg, s: Reg, n: u16 },
     Push { o: Reg, s: Reg },
     PushHole { o: Reg },
     /// Appends everything an iterable yields.

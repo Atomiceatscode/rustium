@@ -1920,6 +1920,16 @@ impl<'a> Compiler<'a> {
     }
 
     fn array(&mut self, items: &[Option<Expr>], t: Reg) {
+        if (1..=16).contains(&items.len()) && !items.iter().any(|x| matches!(x, None | Some(Expr::Spread(_)))) {
+            let mark = self.next;
+            let s = self.temps(items.len() as u16);
+            for (i, x) in items.iter().flatten().enumerate() {
+                self.expr_to(x, s + i as u16);
+            }
+            self.emit(Op::ArrayOf { d: t, s, n: items.len() as u16 });
+            self.next = mark;
+            return;
+        }
         self.emit(Op::Array { d: t, n: items.len() as u32 });
         for x in items {
             let mark = self.next;

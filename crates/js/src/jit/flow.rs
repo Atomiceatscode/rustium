@@ -154,6 +154,7 @@ fn facts(op: &Op) -> Facts {
         | Op::NewPrivate { d, .. }
         | Op::Object { d }
         | Op::Array { d, .. }
+        | Op::ArrayOf { d, .. }
         | Op::RestProps { d, .. }
         | Op::Closure { d, .. }
         | Op::Regex { d, .. }
