@@ -1728,6 +1728,11 @@ impl Core {
         self.just_styled = Some(done);
         match change {
             rustium_css::Change::All => return false,
+            rustium_css::Change::Below(l) => {
+                l.into_iter().for_each(|n| self.touched.mark(n, true));
+                // What else has changed may matter to the layout.
+                (self.dirty, self.unsettled) = (self.dirty.max(Dirty::Some), true);
+            }
             rustium_css::Change::Layout => self.dirty = self.dirty.max(Dirty::Layout),
             // Boxes can be placed by others that move.
             // Paths go by where boxes are, too.

@@ -20,33 +20,33 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | JavaScript: Intl | `test262 intl402/` | 3,309 | 3,436 | 96.3% |
 | DOM | `dom` | 65,264 | 65,787 | 99.2% |
 | HTML elements in the DOM | `html/dom` | 69,544 | 69,872 | 99.5% |
-| HTML semantics and forms | `html/semantics` | 19,627 | 20,322 | 96.5% |
+| HTML semantics and forms | `html/semantics` | 19,626 | 20,322 | 96.5% |
 | HTML syntax | `html/syntax` | 8,780 | 8,871 | 98.9% |
 | HTML web application APIs | `html/webappapis` | 2,712 | 3,091 | 87.7% |
 | Navigation and windows | `html/browsers` | 2,817 | 3,125 | 90.1% |
-| Canvas 2D | `html/canvas` | 5,572 | 5,853 | 95.1% |
+| Canvas 2D | `html/canvas` | 5,616 | 5,893 | 95.2% |
 | Web workers | `workers` | 1,143 | 1,227 | 93.1% |
 | Web messaging | `webmessaging` | 237 | 248 | 95.5% |
-| WebSocket | `websockets` | 1,217 | 1,473 | 82.6% |
-| Fetch | `fetch/api` | 2,595 | 2,645 | 98.1% |
-| XMLHttpRequest | `xhr` | 1,558 | 1,605 | 97.0% |
+| WebSocket | `websockets` | 1,216 | 1,473 | 82.5% |
+| Fetch | `fetch/api` | 2,596 | 2,647 | 98.0% |
+| XMLHttpRequest | `xhr` | 1,557 | 1,605 | 97.0% |
 | URL API | `url` | 10,784 | 10,793 | 99.9% |
 | Web Storage | `webstorage` | 1,281 | 1,311 | 97.7% |
 | File API | `FileAPI` | 928 | 1,010 | 91.8% |
 | Streams | `streams` | 1,531 | 1,536 | 99.6% |
-| Web Animations | `web-animations` | 4,032 | 4,258 | 94.6% |
+| Web Animations | `web-animations` | 4,033 | 4,258 | 94.7% |
 | CSS animations | `css/css-animations` | 1,204 | 1,226 | 98.2% |
 | CSS transitions | `css/css-transitions` | 3,124 | 3,335 | 93.6% |
 | CSS easing | `css/css-easing` | 145 | 167 | 86.8% |
 | SVG | `svg` | 15,597 | 15,967 | 97.6% |
 | Custom elements | `custom-elements` | 4,851 | 4,984 | 97.3% |
-| Shadow DOM | `shadow-dom` | 8,951 | 9,015 | 99.2% |
+| Shadow DOM | `shadow-dom` | 8,952 | 9,015 | 99.3% |
 | UI events | `uievents` | 343 | 453 | 75.7% |
 | Pointer events | `pointerevents` | 1,175 | 1,609 | 73.0% |
 | MathML | `mathml` | 4,555 | 4,628 | 98.4% |
 | DOM parsing and XML | `domparsing` | 3,736 | 3,813 | 97.9% |
 | Web Cryptography | `WebCryptoAPI` | 35,507 | 35,507 | 100% |
-| Encoding | `encoding` | 1,139,919 | 1,140,007 | 99.9% |
+| Encoding | `encoding` | 1,139,968 | 1,140,007 | 99.9% |
 | Compression | `compression` | 338 | 338 | 100% |
 | CSS color | `css/css-color` | 12,598 | 12,802 | 98.4% |
 | CSS grid | `css/css-grid` | 14,221 | 15,461 | 91.9% |
@@ -69,16 +69,16 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS font loading | `css/css-font-loading` | 189 | 242 | 78.0% |
 | CSS properties and values | `css/css-properties-values-api` | 859 | 1,034 | 83.0% |
 | IndexedDB | `IndexedDB` | 1,634 | 1,647 | 99.2% |
-| Media source extensions | `media-source` | 595 | 677 | 87.8% |
+| Media source extensions | `media-source` | 594 | 677 | 87.7% |
 | CSS containment | `css/css-contain` | 470 | 528 | 89.0% |
 | Accessible names | `accname` | 482 | 483 | 99.7% |
 | Accessibility of HTML | `html-aam` | 761 | 776 | 98.0% |
-| Service workers | `service-workers` | 1,824 | 2,103 | 86.7% |
-| Content security policy | `content-security-policy` | 3,587 | 4,352 | 82.4% |
+| Service workers | `service-workers` | 1,829 | 2,103 | 86.9% |
+| Content security policy | `content-security-policy` | 3,580 | 4,352 | 82.2% |
 | Mixed content | `mixed-content` | 2,180 | 2,272 | 95.9% |
 | Referrer policy | `referrer-policy` | 8,376 | 8,456 | 99.0% |
-| WebRTC | `webrtc` | 2,333 | 2,406 | 96.9% |
-| WebCodecs | `webcodecs` | 2,329 | 2,495 | 93.3% |
+| WebRTC | `webrtc` | 2,332 | 2,406 | 96.9% |
+| WebCodecs | `webcodecs` | 2,325 | 2,495 | 93.1% |
 | WebTransport | `webtransport` | 355 | 382 | 92.9% |
 | Web Audio | `webaudio` | 5,638 | 5,813 | 96.9% |
 | Media capture | `mediacapture-streams` | 464 | 498 | 93.1% |
@@ -93,7 +93,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | Payment request | `payment-request` | 198 | 220 | 90.0% |
 | Trusted types | `trusted-types` | 2,716 | 2,760 | 98.4% |
 | Import maps | `import-maps` | 364 | 396 | 91.9% |
-| Resource timing | `resource-timing` | 895 | 1,034 | 86.5% |
+| Resource timing | `resource-timing` | 894 | 1,034 | 86.4% |
 | Intersection observer | `intersection-observer` | 402 | 459 | 87.5% |
 | Resize observer | `resize-observer` | 128 | 135 | 94.8% |
 | CSS text | `css/css-text` | 5,273 | 5,784 | 91.1% |

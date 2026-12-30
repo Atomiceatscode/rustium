@@ -606,6 +606,8 @@ pub struct Core {
     pub(crate) dirty: Dirty,
     /// Whether more than styles may have changed since the last layout.
     pub(crate) unsettled: bool,
+    /// What animations have shown or hidden is being styled.
+    flipping: bool,
     /// What `Dirty::Some` is about.
     pub(crate) touched: rustium_css::Touched,
     pub(crate) motion: crate::motion::Motion,
@@ -856,6 +858,7 @@ impl Core {
             layout: None,
             dirty: Dirty::Sheets,
             unsettled: true,
+            flipping: false,
             touched: Default::default(),
             patterns: Default::default(),
             motion: Default::default(),
@@ -2080,9 +2083,12 @@ impl Core {
         let done = self.style_moved(&units);
         drop(units);
         drop(fonts);
-        if !done {
+        if !done || self.dirty == Dirty::Some && std::mem::replace(&mut self.flipping, true) {
             self.dirty = Dirty::Style;
             self.restyle();
+        } else if self.dirty == Dirty::Some {
+            self.restyle();
+            self.flipping = false;
         } else if self.dirty == Dirty::Layout {
             self.collect_backgrounds();
             self.collect_externals();

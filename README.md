@@ -119,7 +119,7 @@ The [roadmap](docs/ROADMAP.md) says what comes next.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/conformance-dark.svg">
-  <img alt="Bar chart of the share of conformance tests passed in each area. From 100% for URL and HTML parsing to 82.6% for WebSocket." src="docs/assets/conformance-light.svg">
+  <img alt="Bar chart of the share of conformance tests passed in each area. From 100% for URL and HTML parsing to 82.5% for WebSocket." src="docs/assets/conformance-light.svg">
 </picture>
 
 The numbers come from [web-platform-tests](https://github.com/web-platform-tests/wpt), [test262](https://github.com/tc39/test262) and [html5lib-tests](https://github.com/html5lib/html5lib-tests). [All results](docs/CONFORMANCE.md) lists every area and explains what is counted and what is left out. Only some areas include picture comparison tests so far.

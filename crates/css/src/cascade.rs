@@ -164,6 +164,8 @@ pub enum Change {
     /// Styles that make no difference to the layout, by address.
     Paint(HashMap<*const ComputedStyle, Rc<ComputedStyle>>),
     Layout,
+    /// These were not shown before, so what is in them must be styled, too.
+    Below(Vec<NodeId>),
     /// Everything must be styled again.
     All,
 }
@@ -1603,6 +1605,7 @@ impl Stylist {
         self.begin();
         // Boxes with a style that other elements have too cannot be told apart.
         let mut all = Vec::new();
+        let mut flipped = Vec::new();
         while let Some(n) = stack.pop() {
             let Some(old) = tree.styles.get(n.0 as usize).cloned().flatten() else {
                 // Copies of what is not shown can be.
@@ -1619,7 +1622,17 @@ impl Stylist {
             self.is_moving.set(false);
             let new = tree.styles[n.0 as usize].clone().expect("the element was just styled");
             if shown.is_none() || old.display == Display::None {
-                return Change::All;
+                if shown.is_none() && old.display == Display::None {
+                    continue;
+                }
+                layout = true;
+                if shown.is_some() {
+                    flipped.push(n);
+                } else {
+                    doc.flat_children(n).iter().for_each(|&c| tree.forget(doc, c));
+                    tree.uses.remove(&n);
+                }
+                continue;
             }
             layout |= tree.columned.contains(&n);
             let mut pairs = vec![(old.clone(), new.clone())];
@@ -1663,6 +1676,9 @@ impl Stylist {
         self.begin();
         if layout || !swaps.is_empty() {
             self.instantiate(tree, doc, root_size, ctx, fonts, Some(anim));
+        }
+        if !flipped.is_empty() {
+            return Change::Below(flipped);
         }
         if layout { Change::Layout } else { Change::Paint(swaps) }
     }

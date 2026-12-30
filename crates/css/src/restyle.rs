@@ -736,7 +736,23 @@ impl Stylist {
                 .filter(|(k, _)| near(k.0))
                 .map(|(k, v)| (*k, v.clone()))
                 .collect();
+            // Most of what is asked for is nowhere in the document.
+            let mut names: HashSet<u32> = HashSet::default();
+            if known.len() > 40 && !doc.has_shadow {
+                let all = doc.descendants(doc.page).filter_map(|n| doc.element(n));
+                all.for_each(|e| names.extend(e.names()));
+            }
+            let mut absent: HashMap<usize, bool> = HashMap::default();
             for ((n, at, as_host), (list, was)) in known {
+                if !was && !names.is_empty() {
+                    let is_absent = *absent.entry(at).or_insert_with(|| {
+                        let missing = |s: &Selector| s.compounds.first().and_then(|c| Ends::of(&c.0)).is_some_and(|e| e.0.is_disjoint(&names));
+                        list.iter().all(|(_, s)| missing(s))
+                    });
+                    if is_absent {
+                        continue;
+                    }
+                }
                 let is = crate::selector::matches_any_has(&list, doc, n, ctx, as_host);
                 if is != was {
                     self.log.has.borrow_mut().insert((n, at, as_host), (list, is));
