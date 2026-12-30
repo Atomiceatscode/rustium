@@ -177,7 +177,7 @@ pub fn install(vm: &mut Vm) {
 fn has(vm: &mut Vm, this: Value, args: &[Value], set: bool) -> Option<Value> {
     vm.map_data(this, set)?;
     let h = key(vm, args).0;
-    Some(vm.map_data(this, set)?.index.contains_key(&h).into())
+    Some(vm.map_data(this, set)?.has(&h).into())
 }
 fn add(vm: &mut Vm, this: Value, args: &[Value], v: Value, set: bool) -> Option<Value> {
     vm.map_data(this, set)?;

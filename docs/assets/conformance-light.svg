@@ -72,8 +72,8 @@
 <path d="M232 560h480.6a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-480.6z" fill="#d9480f"/>
 <text x="724.6" y="571" font-size="12.5" fill="#1f2328">96.9%</text>
 <text x="220" y="597" font-size="13" text-anchor="end" fill="#1f2328">HTML semantics and forms</text>
-<path d="M232 586h478.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-478.9z" fill="#d9480f"/>
-<text x="722.9" y="597" font-size="12.5" fill="#1f2328">96.5%</text>
+<path d="M232 586h479.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-479.0z" fill="#d9480f"/>
+<text x="723.0" y="597" font-size="12.5" fill="#1f2328">96.5%</text>
 <text x="220" y="623" font-size="13" text-anchor="end" fill="#1f2328">Canvas 2D</text>
 <path d="M232 612h472.3a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-472.3z" fill="#d9480f"/>
 <text x="716.3" y="623" font-size="12.5" fill="#1f2328">95.2%</text>

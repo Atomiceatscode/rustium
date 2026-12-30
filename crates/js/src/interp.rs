@@ -1029,6 +1029,12 @@ impl Vm {
                             }
                         }
                     }
+                    Op::Unpack { s, d, n, to } => {
+                        let s = r!(s);
+                        if !self.unpack(s, base + d as usize, n) {
+                            jump!(to);
+                        }
+                    }
                     Op::IterCall { it, d } => set!(d, tri!(self.call(r!(it + 1), r!(it), &[]))),
                     Op::IterResult { it, d, to } => {
                         let o = r!(d);
@@ -2335,6 +2341,25 @@ impl Vm {
         }
         let is = |o: ObjId, slot: usize, f: P| matches!(self.heap.objs[o.i()].slots.get(slot), Some(Value::Obj(x)) if *x == self.p(f));
         is(array, at.2, P::ArrayValues) && is(iterator, at.3, P::ArrayIteratorNext)
+    }
+
+    /// Puts the first elements of an array onto the stack, unless it takes more
+    /// to know them.
+    pub(crate) fn unpack(&mut self, v: Value, to: usize, n: u8) -> bool {
+        let Value::Obj(o) = v else { return false };
+        if !self.is_plain_array(o) {
+            return false;
+        }
+        let Kind::Array { len, .. } = self.heap.objs[o.i()].kind else { return false };
+        let Some(l) = self.heap.objs[o.i()].list() else { return false };
+        let n = n as usize;
+        if l.len() != len as usize || l.iter().take(n).any(|v| v.is_empty()) {
+            return false;
+        }
+        for i in 0..n {
+            self.stack[to + i] = l.get(i).map_or(Value::Undefined, |v| v.solid());
+        }
+        true
     }
 
     pub fn iter_open(&mut self, v: Value) -> Res<Iter> {

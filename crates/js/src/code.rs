@@ -223,6 +223,9 @@ pub enum Op {
     Iter { d: Reg, s: Reg, is_async: bool, full: bool },
     /// Calls `next`. On completion marks the iterator as finished and jumps.
     IterNext { it: Reg, d: Reg, to: u32 },
+    /// Reads the first elements of a plain array, or jumps if it has to be
+    /// walked in the usual way.
+    Unpack { s: Reg, d: Reg, n: u8, to: u32 },
     /// Calls `next` and leaves the result object, for `for await`.
     IterCall { it: Reg, d: Reg },
     /// Unpacks a result object, jumping if it says `done`.

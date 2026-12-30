@@ -628,9 +628,29 @@ pub enum HashKey {
 #[derive(Default)]
 pub struct MapData {
     pub entries: Vec<Option<(Value, Value)>>,
-    pub index: FastMap<HashKey, u32>,
+    /// Where the entries of keys are, by their hash: a part of the hash and one
+    /// more than the position. Its length is a power of two.
+    cells: Vec<(u32, u32)>,
+    /// What strings and big numbers are compared by, as long as there are any.
+    names: Vec<HashKey>,
+    /// How many entries there are, and how many cells have been in use.
+    count: usize,
+    used: usize,
     /// Positions of running iterators, corrected when entries move.
     pub cursors: Vec<Weak<Cell<usize>>>,
+}
+/// The place of an entry that is gone.
+const GONE: u32 = u32::MAX;
+
+fn hash_of(k: &HashKey) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = crate::string::FastHasher::default();
+    match k {
+        HashKey::Num(n) => h.write_u64(*n),
+        HashKey::Other(_, i) => h.write_u32(!*i),
+        k => k.hash(&mut h),
+    }
+    h.finish()
 }
 
 impl MapData {
@@ -640,34 +660,126 @@ impl MapData {
         self.cursors.push(Rc::downgrade(&c));
         c
     }
-    pub fn set(&mut self, hash: HashKey, k: Value, v: Value) {
-        let n = self.entries.len() as u32;
-        match self.index.entry(hash) {
-            std::collections::hash_map::Entry::Occupied(e) => {
-                if let Some(x) = &mut self.entries[*e.get() as usize] {
-                    x.1 = v;
+    pub fn len(&self) -> usize {
+        self.count
+    }
+    pub fn has(&self, key: &HashKey) -> bool {
+        self.find(key, hash_of(key)).is_some()
+    }
+    /// The cell and the entry of a key.
+    #[inline]
+    fn find(&self, key: &HashKey, hash: u64) -> Option<(usize, usize)> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let (mask, tag) = (self.cells.len() - 1, (hash >> 32) as u32);
+        let mut c = hash as usize & mask;
+        loop {
+            let (t, i) = self.cells[c];
+            if i == 0 {
+                return None;
+            }
+            if t == tag && i != GONE {
+                let i = i as usize - 1;
+                let same = match (key, self.entries[i]) {
+                    (_, None) => false,
+                    (HashKey::Num(n), Some((Value::Num(m), _))) => *n == m.to_bits() || m.is_nan() && f64::from_bits(*n).is_nan(),
+                    (HashKey::Num(_), _) => false,
+                    (HashKey::Other(kind, n), Some((v, _))) => match v {
+                        Value::Obj(o) => (*kind, *n) == (3, o.0),
+                        Value::Sym(s) => (*kind, *n) == (2, s.0),
+                        Value::Bool(b) => (*kind, *n) == (1, b as u32),
+                        Value::Null => (*kind, *n) == (0, 1),
+                        Value::Undefined | Value::Empty => (*kind, *n) == (0, 0),
+                        _ => false,
+                    },
+                    (key, _) => self.names.get(i) == Some(key),
+                };
+                if same {
+                    return Some((c, i));
                 }
             }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(n);
-                self.entries.push(Some((k, v)));
-            }
+            c = (c + 1) & mask;
         }
     }
-    pub fn get(&self, hash: &HashKey) -> Option<Value> {
-        self.index.get(hash).and_then(|&i| self.entries[i as usize]).map(|e| e.1)
+    pub fn set(&mut self, key: HashKey, k: Value, v: Value) {
+        let hash = hash_of(&key);
+        let k = if let Value::Num(n) = k { Value::Num(n + 0.0) } else { k };
+        if let Some((_, i)) = self.find(&key, hash) {
+            if let Some(x) = &mut self.entries[i] {
+                x.1 = v;
+            }
+            return;
+        }
+        if (self.used + 1) * 3 > self.cells.len() * 2 {
+            self.widen();
+        }
+        self.settle(hash, self.entries.len());
+        if matches!(key, HashKey::Num(_) | HashKey::Other(..)) {
+            if !self.names.is_empty() {
+                self.names.push(HashKey::Other(0, 0));
+            }
+        } else {
+            self.names.resize(self.entries.len(), HashKey::Other(0, 0));
+            self.names.push(key);
+        }
+        self.entries.push(Some((k, v)));
+        self.count += 1;
+        self.used += 1;
     }
-    pub fn delete(&mut self, hash: &HashKey) -> bool {
-        let Some(i) = self.index.remove(hash) else { return false };
-        self.entries[i as usize] = None;
-        if self.entries.len() > 32 && self.index.len() * 2 < self.entries.len() {
+    /// Notes the place of an entry in the first free cell.
+    fn settle(&mut self, hash: u64, at: usize) {
+        let mask = self.cells.len() - 1;
+        let mut c = hash as usize & mask;
+        while self.cells[c].1 != 0 {
+            c = (c + 1) & mask;
+        }
+        self.cells[c] = ((hash >> 32) as u32, at as u32 + 1);
+    }
+    /// Makes cells for twice the entries, without those that are gone.
+    fn widen(&mut self) {
+        let n = ((self.count + 1) * 3).next_power_of_two().max(8);
+        self.cells.clear();
+        self.cells.resize(n, (0, 0));
+        self.used = self.count;
+        for i in 0..self.entries.len() {
+            let Some((k, _)) = self.entries[i] else { continue };
+            let key = match k {
+                Value::Num(n) => HashKey::Num(n.to_bits()),
+                Value::Str(_) | Value::Big(_) => self.names[i].clone(),
+                Value::Obj(o) => HashKey::Other(3, o.0),
+                Value::Sym(s) => HashKey::Other(2, s.0),
+                Value::Bool(b) => HashKey::Other(1, b as u32),
+                Value::Null => HashKey::Other(0, 1),
+                Value::Undefined | Value::Empty => HashKey::Other(0, 0),
+            };
+            // All of these are one key.
+            let key = if matches!(k, Value::Num(n) if n.is_nan()) { HashKey::Num(f64::NAN.to_bits()) } else { key };
+            self.settle(hash_of(&key), i);
+        }
+    }
+    pub fn get(&self, key: &HashKey) -> Option<Value> {
+        let (_, i) = self.find(key, hash_of(key))?;
+        self.entries[i].map(|e| e.1)
+    }
+    pub fn delete(&mut self, key: &HashKey) -> bool {
+        let Some((c, i)) = self.find(key, hash_of(key)) else { return false };
+        self.cells[c].1 = GONE;
+        self.entries[i] = None;
+        if let Some(n) = self.names.get_mut(i) {
+            *n = HashKey::Other(0, 0);
+        }
+        self.count -= 1;
+        if self.entries.len() > 32 && self.count * 2 < self.entries.len() {
             self.compact();
         }
         true
     }
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.index.clear();
+        self.cells.clear();
+        self.names.clear();
+        (self.count, self.used) = (0, 0);
         self.cursors.iter().filter_map(Weak::upgrade).for_each(|c| c.set(0));
     }
     fn compact(&mut self) {
@@ -681,8 +793,16 @@ impl MapData {
         for c in self.cursors.iter().filter_map(Weak::upgrade) {
             c.set(moved[c.get().min(moved.len() - 1)]);
         }
+        if !self.names.is_empty() {
+            let mut i = 0;
+            let entries = &self.entries;
+            self.names.retain(|_| {
+                i += 1;
+                entries[i - 1].is_some()
+            });
+        }
         self.entries.retain(Option::is_some);
-        self.index.values_mut().for_each(|i| *i = moved[*i as usize] as u32);
+        self.widen();
     }
 }
 

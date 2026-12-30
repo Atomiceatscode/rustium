@@ -66,6 +66,7 @@ pub fn target(op: &Op) -> (Option<u32>, bool) {
         | Op::JStrictNe { to, .. }
         | Op::JumpAny { to }
         | Op::IterNext { to, .. }
+        | Op::Unpack { to, .. }
         | Op::IterResult { to, .. }
         | Op::ForInNext { to, .. }
         | Op::Dispose { to, .. } => (Some(to), true),
@@ -105,6 +106,7 @@ fn facts(op: &Op) -> Facts {
         | Op::JGe { a, b, .. }
         | Op::JNotGe { a, b, .. } => f([Some(a), Some(b)], None),
         Op::Iter { d, .. } => Facts { write: Some((d, false)), more: 3, ..Facts::default() },
+        Op::Unpack { d, n, .. } => Facts { write: Some((d, false)), more: n as u16, ..Facts::default() },
         Op::IterNext { it, d, .. } | Op::IterResult { it, d, .. } => Facts { write: Some((it.min(d), false)), more: it.abs_diff(d) + 3, ..Facts::default() },
         Op::Yield { d, .. } | Op::YieldRaw { d, .. } | Op::Class { d, .. } | Op::Dispose { d, .. } | Op::Delegate { d, .. } => {
             Facts { write: Some((d, false)), more: 2, ..Facts::default() }

@@ -2070,7 +2070,7 @@ impl Gen<'_> {
                 self.typed(o, true);
                 self.asm.bind(end);
             }
-            Op::IterNext { to, .. } | Op::ForInNext { to, .. } | Op::JumpAny { to } => {
+            Op::IterNext { to, .. } | Op::Unpack { to, .. } | Op::ForInNext { to, .. } | Op::JumpAny { to } => {
                 let end = self.asm.label();
                 if let Op::IterNext { it, d, .. } = *op {
                     self.next_of_array(it, d, end);

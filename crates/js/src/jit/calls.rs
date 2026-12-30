@@ -209,6 +209,7 @@ pub fn has_step(op: &Op) -> bool {
             | SetElem { .. }
             | InitProp { .. }
             | IterNext { .. }
+            | Unpack { .. }
             | ForInNext { .. }
             | Try { .. }
             | EndTry
@@ -280,6 +281,7 @@ fn kind(op: &Op) -> u8 {
         Op::TypeOf { .. } => 20,
         Op::Join { .. } => 21,
         Op::ToPart { .. } => 22,
+        Op::Unpack { .. } => 23,
         _ => 0,
     }
 }
@@ -308,6 +310,7 @@ pub fn step_of(op: &Op) -> usize {
         20 => step::<20>,
         21 => step::<21>,
         22 => step::<22>,
+        23 => step::<23>,
         _ => step::<0>,
     };
     f as usize
@@ -518,6 +521,10 @@ fn one<const K: u8>(vm: &mut Vm, code: &Code, base: usize, pc: usize) -> Result<
         Op::InitProp { o, s, c, name } => {
             vm.init_prop(code, r(vm, o), name, r(vm, s), c)?;
             return Ok(After::Next);
+        }
+        Op::Unpack { s, d, n, .. } => {
+            let s = r(vm, s);
+            return Ok(if vm.unpack(s, base + d as usize, n) { After::Next } else { After::Jump });
         }
         Op::IterNext { it, d, .. } => {
             let mut i = crate::interp::Iter { iter: r(vm, it), next: r(vm, it + 1), index: r(vm, it + 2) };

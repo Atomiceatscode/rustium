@@ -130,7 +130,7 @@ fn map(vm: &mut Vm) {
     });
     vm.method(p, "has", 1, |vm, this, args| {
         let h = vm.hash_key(arg(args, 0));
-        Ok(data(vm, this, false, "has")?.index.contains_key(&h).into())
+        Ok(data(vm, this, false, "has")?.has(&h).into())
     });
     vm.method(p, "delete", 1, |vm, this, args| {
         let h = vm.hash_key(arg(args, 0));
@@ -163,7 +163,7 @@ fn map(vm: &mut Vm) {
         Ok(v)
     });
     vm.method(p, "forEach", 1, |vm, this, args| for_each(vm, this, args, false));
-    vm.getter(p, "size", |vm, this, _| Ok(Value::Num(data(vm, this, false, "size")?.index.len() as f64)));
+    vm.getter(p, "size", |vm, this, _| Ok(Value::Num(data(vm, this, false, "size")?.len() as f64)));
     vm.method(p, "keys", 0, |vm, this, _| iterate(vm, this, IterKind::Keys, false));
     vm.method(p, "values", 0, |vm, this, _| iterate(vm, this, IterKind::Values, false));
     let e = vm.method(p, "entries", 0, |vm, this, _| iterate(vm, this, IterKind::Entries, false));
@@ -254,7 +254,7 @@ fn set(vm: &mut Vm) {
     });
     vm.method(p, "has", 1, |vm, this, args| {
         let h = vm.hash_key(arg(args, 0));
-        Ok(data(vm, this, true, "has")?.index.contains_key(&h).into())
+        Ok(data(vm, this, true, "has")?.has(&h).into())
     });
     vm.method(p, "delete", 1, |vm, this, args| {
         let h = vm.hash_key(arg(args, 0));
@@ -265,7 +265,7 @@ fn set(vm: &mut Vm) {
         Ok(Value::Undefined)
     });
     vm.method(p, "forEach", 1, |vm, this, args| for_each(vm, this, args, true));
-    vm.getter(p, "size", |vm, this, _| Ok(Value::Num(data(vm, this, true, "size")?.index.len() as f64)));
+    vm.getter(p, "size", |vm, this, _| Ok(Value::Num(data(vm, this, true, "size")?.len() as f64)));
     let v = vm.method(p, "values", 0, |vm, this, _| iterate(vm, this, IterKind::Values, true));
     vm.constant(p, "keys", v, WC);
     vm.put(p, PropKey::Sym(SYM_ITERATOR), Value::Obj(v), WC);
@@ -325,7 +325,7 @@ fn set_record(vm: &mut Vm, v: Value) -> Res<(Value, f64, Value, Value)> {
 fn combine(vm: &mut Vm, this: Value, args: &[Value], op: Op) -> Res {
     data(vm, this, true, "union")?;
     let (other, size, has, keys) = set_record(vm, arg(args, 0))?;
-    let ours = |vm: &mut Vm| vm.map_data(this, true).map_or(0, |d| d.index.len()) as f64;
+    let ours = |vm: &mut Vm| vm.map_data(this, true).map_or(0, |d| d.len()) as f64;
     let contains = |vm: &mut Vm, v: Value| {
         let r = vm.call(has, other, &[v])?;
         Ok::<bool, Value>(vm.truthy(r))
@@ -376,10 +376,10 @@ fn combine(vm: &mut Vm, this: Value, args: &[Value], op: Op) -> Res {
             vm.keep(v);
             let v = if let Value::Num(n) = v { Value::Num(n + 0.0) } else { v };
             let h = vm.hash_key(v);
-            let hit = vm.map_data(this, true).is_some_and(|d| d.index.contains_key(&h));
+            let hit = vm.map_data(this, true).is_some_and(|d| d.has(&h));
             match op {
                 Op::Union => {
-                    if !out.index.contains_key(&h) {
+                    if !out.has(&h) {
                         out.set(h, v, Value::Undefined);
                     }
                 }
@@ -391,7 +391,7 @@ fn combine(vm: &mut Vm, this: Value, args: &[Value], op: Op) -> Res {
                     out.delete(&h);
                 }
                 Op::Symmetric => {
-                    if !out.index.contains_key(&h) {
+                    if !out.has(&h) {
                         out.set(h, v, Value::Undefined);
                     }
                 }

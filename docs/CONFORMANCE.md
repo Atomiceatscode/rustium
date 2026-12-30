@@ -18,9 +18,9 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | JavaScript: language | `test262 language/` | 24,760 | 24,858 | 99.6% |
 | JavaScript: built-ins | `test262 built-ins/` | 23,980 | 24,245 | 98.9% |
 | JavaScript: Intl | `test262 intl402/` | 3,309 | 3,436 | 96.3% |
-| DOM | `dom` | 65,264 | 65,787 | 99.2% |
-| HTML elements in the DOM | `html/dom` | 69,543 | 69,872 | 99.5% |
-| HTML semantics and forms | `html/semantics` | 19,627 | 20,322 | 96.5% |
+| DOM | `dom` | 65,265 | 65,787 | 99.2% |
+| HTML elements in the DOM | `html/dom` | 69,542 | 69,872 | 99.5% |
+| HTML semantics and forms | `html/semantics` | 19,621 | 20,312 | 96.5% |
 | HTML syntax | `html/syntax` | 8,780 | 8,871 | 98.9% |
 | HTML web application APIs | `html/webappapis` | 2,712 | 3,091 | 87.7% |
 | Navigation and windows | `html/browsers` | 2,817 | 3,125 | 90.1% |

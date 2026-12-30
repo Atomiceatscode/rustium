@@ -183,6 +183,35 @@ impl Vm {
         }
         self.element_slow(o, i)
     }
+    /// Looks for a number, object or the like in an array of plain elements.
+    /// `None` if that takes more.
+    fn search(&self, o: ObjId, from: f64, v: Value, nan: bool) -> Option<Option<usize>> {
+        let obj = &self.heap[o];
+        let Kind::Array { len, .. } = obj.kind else { return None };
+        let l = obj.list()?;
+        if l.len() != len as usize {
+            return None;
+        }
+        let l = l.get(from as usize..)?;
+        // Holes are looked up in prototypes.
+        let mut whole = true;
+        let found = match v {
+            Value::Num(n) if n.is_nan() => l.iter().position(|x| {
+                whole &= !x.is_empty();
+                nan && matches!(*x, Value::Num(m) if m.is_nan())
+            }),
+            Value::Num(n) => l.iter().position(|x| {
+                whole &= !x.is_empty();
+                matches!(*x, Value::Num(m) if m == n)
+            }),
+            Value::Obj(p) => l.iter().position(|x| {
+                whole &= !x.is_empty();
+                matches!(*x, Value::Obj(q) if p == q)
+            }),
+            _ => return None,
+        };
+        whole.then_some(found.map(|i| i + from as usize))
+    }
     /// The value of a plain element, read in a way that suits `call_by`.
     /// Empty if it takes more to know it.
     #[inline(always)]
@@ -557,6 +586,9 @@ fn includes(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
         return Ok(false.into());
     }
     let mut i = vm.relative(arg(args, 1), n, 0.0)?;
+    if let Some(found) = vm.search(o, i, arg(args, 0), true) {
+        return Ok(found.is_some().into());
+    }
     while i < n {
         let mark = vm.mark();
         let v = vm.at_index(o, i)?;
@@ -576,6 +608,9 @@ fn index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
         return Ok(Value::Num(-1.0));
     }
     let mut i = vm.relative(arg(args, 1), n, 0.0)?;
+    if let Some(found) = vm.search(o, i, arg(args, 0), false) {
+        return Ok(Value::Num(found.map_or(-1.0, |i| i as f64)));
+    }
     while i < n {
         let mark = vm.mark();
         if let Some(v) = vm.element(o, i)? {

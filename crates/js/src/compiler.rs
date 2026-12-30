@@ -223,7 +223,7 @@ impl<'a> Compiler<'a> {
             Jump { to } | Loop { to } | JTrue { to, .. } | JFalse { to, .. } | JNullish { to, .. } | JNotNullish { to, .. }
             | JUndef { to, .. } | JNotUndef { to, .. } | JNotInt { to, .. } | JLt { to, .. } | JNotLt { to, .. }
             | JLe { to, .. } | JNotLe { to, .. } | JGt { to, .. } | JNotGt { to, .. } | JGe { to, .. } | JNotGe { to, .. }
-            | JStrictEq { to, .. } | JStrictNe { to, .. } | IterNext { to, .. } | IterResult { to, .. }
+            | JStrictEq { to, .. } | JStrictNe { to, .. } | IterNext { to, .. } | Unpack { to, .. } | IterResult { to, .. }
             | ForInNext { to, .. } | Try { to, .. } | Dispose { to, .. } => *to = target,
             op => debug_assert!(false, "not a jump: {op:?}"),
         }
@@ -2533,6 +2533,29 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Whether assigning the elements of an array one after the other cannot
+    /// change it, so that they can be read all at once.
+    fn is_simple(&self, items: &[Option<Elem>], kind: Option<VarKind>) -> bool {
+        let plain = |e: &Elem| {
+            let init = e.init.as_ref().is_none_or(|i| matches!(i, Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null));
+            let place = |n: Atom| {
+                let f = self.find(n);
+                f.dynamic.is_empty() && !matches!(f.place, Place::Global)
+            };
+            init && match e.pat {
+                Pat::Ident(n, _) => matches!(kind, Some(VarKind::Let | VarKind::Const)) || place(n),
+                _ => false,
+            }
+        };
+        let Some((last, first)) = items.split_last() else { return false };
+        // Nothing is read after the last one.
+        let end = |e: &Elem| match &e.pat {
+            Pat::Object(l, None) if e.init.is_none() => l.iter().all(|(k, e)| self.static_name(k).is_some() && plain(e)),
+            _ => plain(e),
+        };
+        first.iter().flatten().all(plain) && last.as_ref().is_none_or(end)
+    }
+
     fn assign_pattern(&mut self, p: &Pat, s: Reg, kind: Option<VarKind>) {
         let mark = self.next;
         match p {
@@ -2567,6 +2590,20 @@ impl<'a> Compiler<'a> {
                 }
             }
             Pat::Array(items, rest) => {
+                let mut quick = None;
+                if rest.is_none() && (1..=8).contains(&items.len()) && self.is_simple(items, kind) {
+                    let v = self.temps(items.len() as u16);
+                    let slow = self.emit(Op::Unpack { s, d: v, n: items.len() as u8, to: 0 });
+                    for (i, e) in items.iter().enumerate() {
+                        let Some(e) = e else { continue };
+                        let inner = self.next;
+                        let t = self.target(&e.pat, kind);
+                        self.finish_elem(e, t, v + i as u16, kind);
+                        self.next = inner;
+                    }
+                    quick = Some(self.jump());
+                    self.patch(slow);
+                }
                 let it = self.temps(3);
                 self.emit(Op::Iter { d: it, s, is_async: false, full: false });
                 let error = self.temp();
@@ -2606,6 +2643,9 @@ impl<'a> Compiler<'a> {
                 self.emit(Op::IterAbort { it });
                 self.emit(Op::Throw { s: error });
                 self.patch(done);
+                if let Some(j) = quick {
+                    self.patch(j);
+                }
             }
             p => self.assign_to(p, s, kind),
         }
