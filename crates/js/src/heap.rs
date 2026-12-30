@@ -1028,7 +1028,42 @@ struct Places {
     end: usize,
 }
 
+/// Has the processor fetch what is at a place while other things are done.
+#[inline(always)]
+fn fetch<T>(p: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: this reads nothing, wherever it points to.
+    unsafe {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        _mm_prefetch::<_MM_HINT_T0>(p.cast());
+        _mm_prefetch::<_MM_HINT_T0>(p.cast::<i8>().wrapping_add(size_of::<T>() - 1));
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
+}
+/// Leaves those numbers in the list that `keep` says so of. It looks at the
+/// places they stand for, which are at `from`.
+fn sift<T>(ids: &mut Vec<u32>, from: *const T, mut keep: impl FnMut(u32) -> bool) {
+    let mut to = 0;
+    for i in 0..ids.len() {
+        if let Some(&soon) = ids.get(i + 8) {
+            fetch(from.wrapping_add(soon as usize));
+        }
+        let id = ids[i];
+        if keep(id) {
+            ids[to] = id;
+            to += 1;
+        }
+    }
+    ids.truncate(to);
+}
+
 impl Places {
+    /// What will be given out soon.
+    #[inline(always)]
+    fn soon(&self) -> Option<u32> {
+        self.ids.get(self.left.wrapping_sub(4)).copied()
+    }
     #[inline(always)]
     fn pop(&mut self) -> Option<u32> {
         self.left = self.left.checked_sub(1)?;
@@ -1224,6 +1259,9 @@ impl Heap {
         self.allocated += 160;
         let id = match self.free_objs.pop() {
             Some(i) => {
+                if let Some(i) = self.free_objs.soon() {
+                    fetch(self.objs.as_ptr().wrapping_add(i as usize));
+                }
                 // The other fields were reset when it was freed.
                 let o = &mut self.objs[i as usize];
                 (o.shape, o.kind) = (shape, kind);
@@ -1261,6 +1299,9 @@ impl Heap {
         let c = StrCell { data, len, atom: None };
         let id = match self.free_strs.pop() {
             Some(i) => {
+                if let Some(i) = self.free_strs.soon() {
+                    fetch(self.strs.as_ptr().wrapping_add(i as usize));
+                }
                 self.strs[i as usize] = c;
                 StrId(i)
             }
@@ -2051,7 +2092,7 @@ impl Heap {
     fn sweep_young(&mut self, m: &Marks) {
         let mut kept = 0;
         let mut ids = self.free_objs.young(self.objs.len());
-        ids.retain(|&i| {
+        sift(&mut ids, self.objs.as_ptr(), |i| {
             let i = i as usize;
             if m.objs[i] {
                 let o = &mut self.objs[i];
@@ -2065,7 +2106,7 @@ impl Heap {
         });
         self.free_objs.free(ids.into_iter());
         let mut ids = self.free_strs.young(self.strs.len());
-        ids.retain(|&i| {
+        sift(&mut ids, self.strs.as_ptr(), |i| {
             let s = &mut self.strs[i as usize];
             if m.strs[i as usize] {
                 kept += Self::weigh_str(s);
@@ -2076,7 +2117,7 @@ impl Heap {
         });
         self.free_strs.free(ids.into_iter());
         let mut ids = self.free_envs.young(self.envs.len());
-        ids.retain(|&i| {
+        sift(&mut ids, self.envs.as_ptr(), |i| {
             let i = i as usize;
             if m.envs[i] {
                 let e = &mut self.envs[i];

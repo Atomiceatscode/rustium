@@ -9,6 +9,10 @@ use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::Mutex;
 use windows::core::{Result, GUID};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
@@ -207,6 +211,40 @@ impl Decoder {
     }
 }
 
+/// The graphics card, for the decoders of the system that can use it.
+struct Card(IMFDXGIDeviceManager);
+// SAFETY: the manager is made for being used by many threads, and the device
+// behind it is told that it will be.
+unsafe impl Send for Card {}
+unsafe impl Sync for Card {}
+/// Nothing if there is no card that can do it, or if nobody may use it.
+fn card() -> Option<&'static Card> {
+    static CARD: std::sync::OnceLock<Option<Card>> = std::sync::OnceLock::new();
+    let make = || {
+        if std::env::var("RUSTIUM_GPU").is_ok_and(|v| v == "off") {
+            return None;
+        }
+        // SAFETY: plain calls on objects that live long enough. The card is
+        // kept for good, and so the system has to stay started as well.
+        unsafe {
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).ok()?;
+            let mut device = None;
+            let flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, None).ok()?;
+            let device = device?;
+            let _ = windows::core::Interface::cast::<ID3D11Multithread>(&device).ok()?.SetMultithreadProtected(true);
+            let (mut token, mut manager) = (0, None);
+            MFCreateDXGIDeviceManager(&mut token, &mut manager).ok()?;
+            let manager = manager?;
+            manager.ResetDevice(&device, token).ok()?;
+            Some(Card(manager))
+        }
+    };
+    CARD.get_or_init(make).as_ref()
+}
+/// How many pixels a picture has for which it is worth asking the card.
+const WORTH: u32 = 320 * 240;
+
 struct Transform {
     mft: IMFTransform,
     codec: Codec,
@@ -219,6 +257,9 @@ struct Transform {
     /// Whether each picture has to come out at once.
     quick: bool,
     output: Output,
+    /// What it was made from, while the graphics card has yet to show that it
+    /// can do it.
+    trial: Option<(IMFActivate, Track)>,
 }
 #[derive(Clone, Copy, Default)]
 struct Output {
@@ -241,6 +282,18 @@ struct Output {
 
 impl Transform {
     fn new(a: &IMFActivate, t: &Track, quick: bool) -> Result<Transform> {
+        // Cards have stopped taking VP8, and some take less than others.
+        let large = matches!(t.shape, Shape::Video { width, height } if width * height > WORTH);
+        if !quick && large && t.codec != Codec::Vp8 && card().is_some() {
+            if let Ok(d) = Transform::with(a, t, quick, true) {
+                return Ok(d);
+            }
+            // SAFETY: what it had made is gone. The next one is to be new.
+            let _ = unsafe { a.ShutdownObject() };
+        }
+        Transform::with(a, t, quick, false)
+    }
+    fn with(a: &IMFActivate, t: &Track, quick: bool, asked: bool) -> Result<Transform> {
         // SAFETY: plain calls on objects that live long enough.
         unsafe {
             let mft: IMFTransform = a.ActivateObject()?;
@@ -252,6 +305,14 @@ impl Transform {
                 }
                 if let Ok(c) = windows::core::Interface::cast::<ICodecAPI>(&mft) {
                     let _ = c.SetValue(&CODECAPI_AVLowLatencyMode, &1u32.into());
+                }
+            }
+            let mut trial = None;
+            if let Some(c) = card().filter(|_| asked) {
+                let aware = mft.GetAttributes().and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE)).is_ok_and(|v| v != 0);
+                let p = windows::core::Interface::as_raw(&c.0) as usize;
+                if aware && mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, p).is_ok() {
+                    trial = Some((a.clone(), t.clone()));
                 }
             }
             let input = MFCreateMediaType()?;
@@ -286,7 +347,7 @@ impl Transform {
                 Codec::H265 => hevc_units(&t.config),
                 _ => None,
             };
-            let mut out = Transform { mft, codec: t.codec, video, units, raw: false, quick, output: Output::default() };
+            let mut out = Transform { mft, codec: t.codec, video, units, raw: false, quick, output: Output::default(), trial };
             out.choose_output()?;
             let _ = out.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
             let _ = out.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -323,6 +384,21 @@ impl Transform {
     }
 
     fn push(&mut self, p: &Packet, out: &mut Vec<Decoded>) -> Result<()> {
+        let before = out.len();
+        let r = self.push_one(p, out);
+        if out.len() > before {
+            self.trial = None;
+        } else if let Some((a, t)) = self.trial.take_if(|_| r.is_err()) {
+            // SAFETY: the one that failed is not used any more.
+            let _ = unsafe { a.ShutdownObject() };
+            let raw = self.raw;
+            *self = Transform::with(&a, &t, self.quick, false)?;
+            self.raw = raw;
+            return self.push_one(p, out);
+        }
+        r
+    }
+    fn push_one(&mut self, p: &Packet, out: &mut Vec<Decoded>) -> Result<()> {
         if p.key && matches!(self.codec, Codec::Vp8 | Codec::Vp9) {
             let now = if self.codec == Codec::Vp9 { vp9_colours(&p.data) } else { None };
             self.output.said = Some(now.unwrap_or(if self.output.crop.3 >= 720 { (Weights::Bt709, 1, false) } else { (Weights::Bt601, 6, false) }));
@@ -638,6 +714,61 @@ fn tight(b: &[u8], o: &Output) -> Option<Raw> {
     Some(Raw { layout: Layout::new("NV12")?, size: (w, h), planes: vec![(0, w), (w * h, cw)], bytes, weights, full: o.weights.1, codes: o.codes })
 }
 
+/// Does as much of a row as goes in pieces of eight pixels, and gives how much
+/// that was. The numbers are those of `picture`.
+#[cfg(target_arch = "x86_64")]
+fn eight_by_eight(row: &mut [[u8; 4]], bright: &[u8], colour: &[u8], m: &Matrix) -> usize {
+    use std::arch::x86_64::*;
+    let n = row.len().min(bright.len()).min(colour.len()) & !7;
+    // SAFETY: each round reads eight bytes of both and writes eight pixels,
+    // for which there is room up to `n`. All processors of the kind have this.
+    unsafe {
+        let two = |a: i32, b: i32| _mm_set1_epi32((b as u32).wrapping_shl(16) as i32 | a & 0xffff);
+        let (zero, black, half) = (_mm_setzero_si128(), _mm_set1_epi16(m.black as i16), _mm_set1_epi16(128));
+        let (round, full) = (_mm_set1_epi32(4096), _mm_set1_epi8(-1));
+        let (y, r, g, b) = (two(m.y, 0), two(0, m.rv), two(-m.gu, -m.gv), two(m.bu, 0));
+        for i in (0..n).step_by(8) {
+            let l = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64(bright.as_ptr().add(i).cast()), zero), black);
+            let l = (_mm_madd_epi16(_mm_unpacklo_epi16(l, zero), y), _mm_madd_epi16(_mm_unpackhi_epi16(l, zero), y));
+            let uv = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64(colour.as_ptr().add(i).cast()), zero), half);
+            // One colour is for two pixels.
+            let part = |by: __m128i| {
+                let c = _mm_add_epi32(_mm_madd_epi16(uv, by), round);
+                let (a, b) = (_mm_add_epi32(l.0, _mm_unpacklo_epi32(c, c)), _mm_add_epi32(l.1, _mm_unpackhi_epi32(c, c)));
+                let c = _mm_packs_epi32(_mm_srai_epi32::<13>(a), _mm_srai_epi32::<13>(b));
+                _mm_packus_epi16(c, c)
+            };
+            let (rg, ba) = (_mm_unpacklo_epi8(part(r), part(g)), _mm_unpacklo_epi8(part(b), full));
+            let to: *mut __m128i = row.as_mut_ptr().add(i).cast();
+            _mm_storeu_si128(to, _mm_unpacklo_epi16(rg, ba));
+            _mm_storeu_si128(to.add(1), _mm_unpackhi_epi16(rg, ba));
+        }
+    }
+    n
+}
+#[cfg(not(target_arch = "x86_64"))]
+fn eight_by_eight(_: &mut [[u8; 4]], _: &[u8], _: &[u8], _: &Matrix) -> usize {
+    0
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rows_are_the_same_in_pieces() {
+        // The first pixels go in pieces, and a row of six never does.
+        for (w, full) in [(Weights::Bt709, false), (Weights::Bt601, true), (Weights::Bt2020, false)] {
+            let o = |width| Output { width, height: 2, stride: 8, crop: (0, 0, width, 2), matrix: Matrix::new(w, full), ..Output::default() };
+            for seed in 0..5000u32 {
+                let b: Vec<u8> = (0..24u32).map(|i| ((seed * 24 + i).wrapping_mul(2654435761) >> 13) as u8).collect();
+                let (a, c) = (picture(&b, &o(8)).unwrap(), picture(&b, &o(6)).unwrap());
+                for y in 0..2 {
+                    assert_eq!(a.pixels[y * 8..][..6], c.pixels[y * 6..][..6]);
+                }
+            }
+        }
+    }
+}
+
 /// Turns a picture in NV12 into one that can be drawn.
 fn picture(b: &[u8], o: &Output) -> Option<Bitmap> {
     let (x0, y0, w, h) = o.crop;
@@ -658,7 +789,8 @@ fn picture(b: &[u8], o: &Output) -> Option<Bitmap> {
             let y = y0 + first + i;
             let bright = &luma[y * o.stride + x0..][..w];
             let colour = &chroma[y / 2 * o.stride + (x0 & !1)..];
-            for (px, (ys, uv)) in row.chunks_mut(2).zip(bright.chunks(2).zip(colour.chunks_exact(2))) {
+            let done = eight_by_eight(row, bright, colour, &m);
+            for (px, (ys, uv)) in row[done..].chunks_mut(2).zip(bright[done..].chunks(2).zip(colour[done..].chunks_exact(2))) {
                 let (u, v) = (uv[0] as i32 - 128, uv[1] as i32 - 128);
                 let (r, g, b) = (m.rv * v + 4096, 4096 - m.gu * u - m.gv * v, m.bu * u + 4096);
                 for (p, y) in px.iter_mut().zip(ys) {
@@ -673,7 +805,7 @@ fn picture(b: &[u8], o: &Output) -> Option<Bitmap> {
         }
     };
     // Large pictures are shared out between a few threads.
-    let parts = if w * h > 600_000 { 4 } else { 1 };
+    let parts = if w * h > 3_000_000 { 4 } else { 1 };
     let each = h.div_ceil(parts).next_multiple_of(2);
     std::thread::scope(|s| {
         let mut rest = pixels.chunks_mut(each * w).enumerate();

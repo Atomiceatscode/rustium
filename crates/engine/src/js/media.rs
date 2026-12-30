@@ -234,7 +234,7 @@ impl Core {
         let Some(m) = self.media.get_mut(&id) else { return };
         let Some(f) = m.player.frame(m.seen) else { return };
         m.seen = f.number;
-        let b = Rc::new((*f.bitmap).clone());
+        let b = Rc::new(std::sync::Arc::try_unwrap(f.bitmap).unwrap_or_else(|b| (*b).clone()));
         m.picture = Some(b.clone());
         if !m.hidden {
             let n = m.node;

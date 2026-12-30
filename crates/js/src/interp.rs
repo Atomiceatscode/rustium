@@ -51,6 +51,8 @@ pub(crate) struct Line(Option<Ready>);
 struct Ready {
     entry: jit::Entry,
     closure: *const Closure,
+    /// Where on the stack the function goes.
+    at: usize,
     bridge: *const jit::Bridge,
     back: u64,
     f: u32,
@@ -1312,7 +1314,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn call_by<const N: usize>(&mut self, line: &mut Line, f: Value, this: Value, args: [Value; N]) -> Res {
         let Some(l) = &mut line.0 else { return self.call_first(line, f, this, args) };
-        let at = l.entry.base - 2;
+        let at = l.at;
         // SAFETY: the caller holds the function, and with it the closure.
         let c = unsafe { &*l.closure };
         let quick = c.code.as_ref().map_or(0, |c| c.heat.quick());
@@ -1329,6 +1331,8 @@ impl Vm {
             }
         }
         self.top = at + 2 + N;
+        // Whoever returned has left those of the caller there.
+        (l.entry.base, l.entry.regs) = (at + 2, self.stack.0.as_ptr().wrapping_add(at + 2));
         (l.entry.objs, l.entry.envs, l.entry.temps) = (self.heap.objs.as_mut_ptr(), self.heap.envs.as_ptr(), self.heap.temps.len());
         // SAFETY: there is a frame, and the closure is on the stack.
         let next = unsafe { (*l.bridge).run(&mut l.entry, quick, l.back, N as u32, c, l.f) };
@@ -1388,6 +1392,7 @@ impl Vm {
             };
             line.0 = Some(Ready {
                 entry,
+                at: base - 2,
                 closure: &**c,
                 bridge,
                 back: (self.pc as u64 + 1) & 0xffff_ffff | ((base - 2 - caller.base) as u64) << 32,

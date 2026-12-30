@@ -183,6 +183,17 @@ impl Vm {
         }
         self.element_slow(o, i)
     }
+    /// The value of a plain element, read in a way that suits `call_by`.
+    /// Empty if it takes more to know it.
+    #[inline(always)]
+    fn plain_element(&mut self, o: ObjId, i: f64) -> Value {
+        let v = match self.heap.objs[o.i()].list().and_then(|l| l.get(i as usize)) {
+            Some(v) if !v.is_empty() => v.solid(),
+            _ => return Value::Empty,
+        };
+        self.keep(v);
+        v
+    }
     #[inline(never)]
     fn element_slow(&mut self, o: ObjId, i: f64) -> Res<Option<Value>> {
         let k = self.index_key(i);
@@ -424,6 +435,12 @@ enum Each {
     Every,
 }
 
+/// An object as a value that lies in memory as one piece. If its parts were
+/// written each time, reading them together would have to wait.
+fn whole(o: ObjId) -> Value {
+    std::hint::black_box(Value::Obj(o))
+}
+
 fn each(vm: &mut Vm, this: Value, args: &[Value], kind: Each) -> Res {
     let mut line = Line::default();
     let o = vm.to_object(this)?;
@@ -437,10 +454,15 @@ fn each(vm: &mut Vm, this: Value, args: &[Value], kind: Each) -> Res {
     };
     let mut to = 0.0;
     let mut i = 0.0;
+    let me = whole(o);
     while i < n {
         let mark = vm.mark();
-        if let Some(v) = vm.element(o, i)? {
-            let r = vm.call_by(&mut line, f, t, [v, Value::Num(i), Value::Obj(o)])?;
+        let v = match vm.plain_element(o, i) {
+            Value::Empty => vm.element_slow(o, i)?.unwrap_or(Value::Empty),
+            v => v,
+        };
+        if !v.is_empty() {
+            let r = vm.call_by(&mut line, f, t, [v, Value::Num(i), me])?;
             match (kind, out) {
                 (Each::Map, Some(a)) => vm.create_index(a, i, r)?,
                 (Each::Filter, Some(a)) if vm.truthy(r) => {
@@ -467,12 +489,16 @@ fn find(vm: &mut Vm, this: Value, args: &[Value], index: bool, last: bool) -> Re
     let o = vm.to_object(this)?;
     let n = vm.length_of(o)?;
     let f = vm.callback(arg(args, 0))?;
+    let (t, me) = (arg(args, 1), whole(o));
     let mut k = 0.0;
     while k < n {
         let i = if last { n - 1.0 - k } else { k };
         let mark = vm.mark();
-        let v = vm.at_index(o, i)?;
-        let r = vm.call_by(&mut line, f, arg(args, 1), [v, Value::Num(i), Value::Obj(o)])?;
+        let v = match vm.plain_element(o, i) {
+            Value::Empty => vm.at_index(o, i)?,
+            v => v,
+        };
+        let r = vm.call_by(&mut line, f, t, [v, Value::Num(i), me])?;
         if vm.truthy(r) {
             return Ok(if index { Value::Num(i) } else { v });
         }
@@ -488,13 +514,18 @@ fn reduce(vm: &mut Vm, this: Value, args: &[Value], right: bool) -> Res {
     let n = vm.length_of(o)?;
     let f = vm.callback(arg(args, 0))?;
     let mut acc = args.get(1).copied();
+    let me = whole(o);
     let mut k = 0.0;
     while k < n {
         let i = if right { n - 1.0 - k } else { k };
         let mark = vm.mark();
-        if let Some(v) = vm.element(o, i)? {
+        let v = match vm.plain_element(o, i) {
+            Value::Empty => vm.element_slow(o, i)?.unwrap_or(Value::Empty),
+            v => v,
+        };
+        if !v.is_empty() {
             let r = match acc {
-                Some(x) => vm.call_by(&mut line, f, Value::Undefined, [x, v, Value::Num(i), Value::Obj(o)])?,
+                Some(x) => vm.call_by(&mut line, f, Value::Undefined, [x, v, Value::Num(i), me])?,
                 None => v,
             };
             acc = Some(r);

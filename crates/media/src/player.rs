@@ -244,10 +244,11 @@ impl Player {
     pub fn bytes(&self, video: bool) -> usize {
         self.shared.lock().buffer(video).bytes
     }
-    /// The picture for now, if it is another one than number `seen`.
+    /// The picture for now, if it is another one than number `seen`. It is
+    /// given away, so nobody can ask for it again.
     pub fn frame(&self, seen: u64) -> Option<Frame> {
         self.shared.told.store(false, Ordering::Relaxed);
-        self.shared.lock().frame.clone().filter(|f| f.number != seen)
+        self.shared.lock().frame.take().filter(|f| f.number != seen)
     }
     /// How many pictures were shown, and how many came too late.
     pub fn counts(&self) -> (u64, u64) {
