@@ -13,7 +13,7 @@ No Chromium, no WebKit, no Gecko, no V8.
 <img alt="Written in Rust" src="https://img.shields.io/badge/rust-stable-d9480f?logo=rust">
 <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-windows-59636e">
 <a href="docs/CONFORMANCE.md"><img alt="test262 language tests: 99.6%" src="https://img.shields.io/badge/test262_language-99.6%25-2f9e44"></a>
-<a href="docs/CONFORMANCE.md"><img alt="DOM tests: 99.1%" src="https://img.shields.io/badge/WPT_dom-99.1%25-2f9e44"></a>
+<a href="docs/CONFORMANCE.md"><img alt="DOM tests: 99.2%" src="https://img.shields.io/badge/WPT_dom-99.2%25-2f9e44"></a>
 <a href="LICENSE"><img alt="Licence: BSD-3-Clause" src="https://img.shields.io/badge/licence-BSD--3--Clause-1f6feb"></a>
 
 [Quick start](#quick-start) ·
@@ -119,7 +119,7 @@ The [roadmap](docs/ROADMAP.md) says what comes next.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/conformance-dark.svg">
-  <img alt="Bar chart of the share of conformance tests passed in each area. From 100% for URL and HTML parsing to 82.6% for WebSocket." src="docs/assets/conformance-light.svg">
+  <img alt="Bar chart of the share of conformance tests passed in each area. From 100% for URL and HTML parsing to 82.5% for WebSocket." src="docs/assets/conformance-light.svg">
 </picture>
 
 The numbers come from [web-platform-tests](https://github.com/web-platform-tests/wpt), [test262](https://github.com/tc39/test262) and [html5lib-tests](https://github.com/html5lib/html5lib-tests). [All results](docs/CONFORMANCE.md) lists every area and explains what is counted and what is left out. Only some areas include picture comparison tests so far.

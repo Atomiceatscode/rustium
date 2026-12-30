@@ -29,6 +29,7 @@ pub use dispose::Disposer;
 pub(crate) use error::error as new_error;
 pub use intl::IntlObject;
 pub use temporal::Temporal;
+pub use number::arith_of;
 pub use typed::{f16_to_f64, f64_to_f16};
 
 /// Creates all standard objects.

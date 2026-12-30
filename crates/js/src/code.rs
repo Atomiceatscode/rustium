@@ -76,6 +76,8 @@ pub enum Op {
     AddAny { d: Reg, a: Reg, b: Reg },
     /// The same for other operators and comparisons.
     BinAny { d: Reg },
+    /// A call whose work is done in place. `num` if that gives a number.
+    Quick { d: Reg, f: Reg, n: u16, num: bool },
     /// The same for jumps that compare.
     JumpAny { to: u32 },
     Sub { d: Reg, a: Reg, b: Reg },
@@ -278,9 +280,33 @@ pub struct Source {
     pub first_line: u32,
     /// Where lines start, found when first needed.
     pub lines: OnceCell<Vec<u32>>,
+    /// How many characters there are before each `PIECE` bytes. The lines of
+    /// many scripts are very long.
+    pub before: OnceCell<Vec<u32>>,
 }
 
+/// See `Source::before`.
+const PIECE: usize = 1024;
+
 impl Source {
+    /// The number of characters before a position.
+    fn characters(&self, at: usize) -> u32 {
+        // Continuation bytes do not start a character.
+        let count = |b: &[u8]| b.iter().filter(|&&b| b & 0xc0 != 0x80).count() as u32;
+        let text = self.text.as_bytes();
+        let before = self.before.get_or_init(|| {
+            let mut n = 0;
+            let add = |piece| {
+                let before = n;
+                n += count(piece);
+                before
+            };
+            text.chunks(PIECE).map(add).collect()
+        });
+        let at = at.min(text.len());
+        let piece = (at / PIECE).min(before.len().saturating_sub(1));
+        before.get(piece).map_or(0, |n| n + count(&text[piece * PIECE..at]))
+    }
     /// Whether the code is part of the browser and not to be seen by pages.
     pub fn is_internal(&self) -> bool {
         self.url.starts_with("internal:")
@@ -293,11 +319,8 @@ impl Source {
             std::iter::once(0).chain(self.text.bytes().enumerate().filter_map(after)).collect()
         });
         let line = lines.partition_point(|&l| l <= pos).max(1) - 1;
-        let column = self.text.as_bytes().get(lines[line] as usize..pos as usize).map_or(0, |b| {
-            // Continuation bytes do not start a character.
-            b.iter().filter(|&&b| b & 0xc0 != 0x80).count()
-        });
-        (self.first_line + line as u32, column as u32 + 1)
+        let column = if pos as usize <= self.text.len() { self.characters(pos as usize) - self.characters(lines[line] as usize) } else { 0 };
+        (self.first_line + line as u32, column + 1)
     }
 }
 

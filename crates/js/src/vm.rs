@@ -1542,7 +1542,7 @@ impl Vm {
         Vm::new_source_of(text, url, first_line, None)
     }
     pub fn new_source_of(text: &str, url: &str, first_line: u32, host: Option<Rc<dyn std::any::Any>>) -> Rc<Source> {
-        Rc::new(Source { text: text.into(), url: url.into(), base: url.into(), host, first_line, lines: OnceCell::new() })
+        Rc::new(Source { text: text.into(), url: url.into(), base: url.into(), host, first_line, lines: OnceCell::new(), before: OnceCell::new() })
     }
     /// What the host gave with the running script.
     pub fn host_of_script(&self) -> Option<Rc<dyn std::any::Any>> {
@@ -1553,7 +1553,7 @@ impl Vm {
     /// script that made it.
     fn nested_source(&self, text: &str) -> Rc<Source> {
         let base = self.base_url();
-        Rc::new(Source { text: text.into(), url: String::new(), base, host: self.host_of_script(), first_line: 1, lines: OnceCell::new() })
+        Rc::new(Source { text: text.into(), url: String::new(), base, host: self.host_of_script(), first_line: 1, lines: OnceCell::new(), before: OnceCell::new() })
     }
     /// The URL of the running script, for resolving others.
     pub fn base_url(&self) -> String {

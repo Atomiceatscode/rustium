@@ -329,6 +329,11 @@ impl Asm {
     pub fn sse(&mut self, op: u8, d: X, s: X) {
         self.rr(0xf2, false, &[0x0f, op], d, s);
     }
+    /// Rounds down, up or to zero (1 to 3), without an exception.
+    pub fn round(&mut self, d: X, s: X, how: u8) {
+        self.rr(0x66, false, &[0x0f, 0x3a, 0x0b], d, s);
+        self.byte(8 | how);
+    }
     pub fn xorps(&mut self, d: X, s: X) {
         self.rr(0, false, &[0x0f, 0x57], d, s);
     }

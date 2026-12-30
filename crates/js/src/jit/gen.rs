@@ -8,6 +8,7 @@
 use super::asm::*;
 use super::calls::{self, has_step};
 use super::flow::{self, Set};
+use super::inline::{Plan, Script};
 use super::Entry;
 use crate::atoms as a;
 use crate::code::*;
@@ -15,6 +16,7 @@ use crate::heap::*;
 use crate::interp::{ADD, LEXICAL, OWN};
 use crate::ast::FuncKind;
 use crate::vm::{Frame, Vm, MAX_FRAMES, STACK};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::mem::{offset_of, size_of};
 
@@ -35,6 +37,8 @@ const ENVS: R = RBP;
 const HOMES: X = 6;
 /// Space on the stack for one number.
 const LOCAL: M = M(RSP, 40);
+/// Where the environment is while a call is done in place.
+const OUTER: M = M(RSP, 32);
 /// Where the pointer to the `Entry` is kept.
 const ENTRY: M = M(RSP, 48);
 
@@ -71,7 +75,6 @@ const SIGNED: u8 = 7;
 
 /// The functions that help, by address.
 const CALL: fn() -> usize = || calls::call as *const () as usize;
-const STEP: fn() -> usize = || calls::step as *const () as usize;
 
 /// Where the parts of a `Vec` are, which only a look at one can tell.
 #[derive(Clone, Copy)]
@@ -160,6 +163,9 @@ struct Int {
     at: R,
     /// Whether the number is this integer (or -0 for 0), and its bounds.
     whole: bool,
+    /// It could be something else if the interpreter made the number, as the
+    /// function that was to be called may have been another one.
+    unsure: bool,
     low: i64,
     high: i64,
 }
@@ -172,7 +178,7 @@ const I32: (i64, i64) = (i32::MIN as i64, i32::MAX as i64);
 
 impl Int {
     fn fixed(r: Reg, v: i64) -> Int {
-        Int { r, at: NOWHERE, whole: true, low: v, high: v }
+        Int { r, at: NOWHERE, whole: true, unsure: false, low: v, high: v }
     }
     /// The number if it is always the same.
     fn value(&self) -> Option<i64> {
@@ -245,6 +251,16 @@ extern "win64" fn to_int32(v: f64) -> i32 {
 
 struct Gen<'a> {
     ops: &'a [Op],
+    /// Where to go if a call can't be done in place, while that is written,
+    /// and all of these.
+    refuse: Option<Label>,
+    refused: Vec<(Label, usize)>,
+    /// Where numbers are not as they should be, and the instruction to go on
+    /// with in the interpreter.
+    unfit: Vec<(Label, usize)>,
+    plans: &'a HashMap<usize, Plan>,
+    /// Whether anything known for the current instruction is unsure.
+    unsure: bool,
     /// See `flow::small`, for the current instruction, and `flow::joins`.
     small: Set,
     joins: Vec<bool>,
@@ -303,7 +319,7 @@ fn is_native(op: &Op) -> bool {
         Add { .. } | Sub { .. } | Mul { .. } | Div { .. } | Mod { .. } | AddInt { .. } | Inc { .. } | Dec { .. } => true,
         Shl { .. } | Shr { .. } | UShr { .. } | And { .. } | Or { .. } | Xor { .. } | BitNot { .. } => true,
         Lt { .. } | Gt { .. } | Le { .. } | Ge { .. } | Eq { .. } | Ne { .. } | StrictEq { .. } | StrictNe { .. } => true,
-        TypeIs { .. } | ToNumeric { .. } | Neg { .. } | Plus { .. } | Not { .. } => true,
+        Quick { .. } | TypeIs { .. } | ToNumeric { .. } | Neg { .. } | Plus { .. } | Not { .. } => true,
         Jump { .. } | Loop { .. } | JTrue { .. } | JFalse { .. } | JNullish { .. } | JNotNullish { .. } => true,
         JUndef { .. } | JNotUndef { .. } | JNotInt { .. } | JStrictEq { .. } | JStrictNe { .. } => true,
         JLt { .. } | JNotLt { .. } | JLe { .. } | JNotLe { .. } | JGt { .. } | JNotGt { .. } | JGe { .. } | JNotGe { .. } => true,
@@ -315,7 +331,7 @@ fn is_native(op: &Op) -> bool {
 
 /// The machine code of a function.
 /// `ops` are the instructions of `code`, some in the way they should be done.
-pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
+pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op], plans: &HashMap<usize, Plan>) -> Option<Output> {
     if !as_expected() {
         return None;
     }
@@ -333,7 +349,7 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
     let bytes = bytes_parts()?;
     let mut held: Vec<Vec<Int>> = Vec::with_capacity(ops.len());
     let (ints, result, wides, parts) = (Vec::new(), None, Vec::new(), [None; 3]);
-    let mut g = Gen { ops, small: known_now, joins, ints, result, wides, bytes, parts, asm, code, places, homes, known: known_now, leave, slow: None, other: None, steps: false, after: known_now, handoff, vec };
+    let mut g = Gen { ops, refuse: None, refused: Vec::new(), unfit: Vec::new(), plans, unsure: false, small: known_now, joins, ints, result, wides, bytes, parts, asm, code, places, homes, known: known_now, leave, slow: None, other: None, steps: false, after: known_now, handoff, vec };
 
     let (mut left, mut others) = (Vec::new(), Vec::new());
     // Where the interpreter may come from elsewhere, or from the one before.
@@ -342,6 +358,7 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
     for (pc, op) in ops.iter().enumerate() {
         g.known = known[pc];
         g.small = small[pc];
+        g.unsure = false;
         if g.joins[pc] {
             g.ints.clear();
         }
@@ -373,14 +390,14 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
             }
             left.push((pc, l));
         }
-        if g.steps || matches!(op, Op::Call { .. } | Op::New { .. } | Op::Super { .. }) {
+        if g.steps || matches!(op, Op::Quick { .. } | Op::Call { .. } | Op::New { .. } | Op::Super { .. }) {
             entered[pc + 1] = true;
         }
-        others.extend(g.other.take().map(|l| (pc, l, if calls { CALL } else { STEP })));
+        others.extend(g.other.take().map(|l| (pc, l, if calls { CALL() } else { calls::step_of(&code.ops[pc]) })));
     }
     for (pc, l, f) in others {
         g.asm.bind(l);
-        g.help(pc, f());
+        g.help(pc, f);
         // The number is only in memory now.
         if let Op::Plus { d, .. } = ops[pc] {
             if let Some(h) = g.home(d) {
@@ -389,7 +406,7 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
         }
         if flow::target(&ops[pc]).1 {
             if let Some(ints) = held.get(pc + 1) {
-                g.regain(ints);
+                g.regain(ints, pc + 1);
             }
             g.asm.jmp(g.places[pc + 1]);
         }
@@ -492,6 +509,9 @@ pub fn bridge() -> Option<(Vec<u8>, usize)> {
 impl Gen<'_> {
     /// Leaves the current instruction to someone else.
     fn slow(&mut self) -> Label {
+        if let Some(l) = self.refuse {
+            return l;
+        }
         if !self.steps {
             return self.exit();
         }
@@ -501,6 +521,9 @@ impl Gen<'_> {
     /// Leaves it to the interpreter. This has to be so if what is known after
     /// it depends on taking the fast way.
     fn exit(&mut self) -> Label {
+        if let Some(l) = self.refuse {
+            return l;
+        }
         let asm = &mut self.asm;
         *self.slow.get_or_insert_with(|| asm.label())
     }
@@ -544,7 +567,7 @@ impl Gen<'_> {
         self.asm.load(VM, M(RDI, offset_of!(Entry, vm) as i32));
         self.asm.load(CACHES, M(RDI, offset_of!(Entry, caches) as i32));
         self.places_of(RDI);
-        self.regain(ints);
+        self.regain(ints, pc);
         self.asm.jmp(self.places[pc]);
         self.asm.bind(fail);
         self.asm.int32(RAX, pc as u32);
@@ -632,13 +655,33 @@ impl Gen<'_> {
     // ---- integers ------------------------------------------------------
 
     /// Puts integers where they are expected to be.
-    fn regain(&mut self, ints: &[Int]) {
+    fn regain(&mut self, ints: &[Int], pc: usize) {
         let mut done = 0u16;
         for i in ints {
             if i.at != NOWHERE && done >> i.at & 1 == 0 {
                 done |= 1 << i.at;
                 self.asm.load_f64(1, payload(i.r));
-                self.convert(1, i.at, i.whole);
+                self.convert(1, i.at, i.whole && !i.unsure);
+                if i.whole && i.unsure {
+                    let unfit = self.asm.label();
+                    self.unfit.push((unfit, pc));
+                    self.asm.from_int(true, 0, i.at);
+                    self.asm.ucomisd(0, 1);
+                    self.asm.jcc(Cc::NE, unfit);
+                    self.asm.jcc(Cc::P, unfit);
+                    self.asm.mov(RAX, i.at);
+                    self.asm.int64(RCX, i.low as u64);
+                    self.asm.alu(MINUS, true, RAX, RCX);
+                    self.asm.int64(RCX, (i.high - i.low) as u64);
+                    self.asm.alu(CMP, true, RAX, RCX);
+                    self.asm.jcc(Cc::A, unfit);
+                    if i.low >= 0 {
+                        // Not even -0.
+                        self.asm.bits_to(RAX, 1);
+                        self.asm.test(true, RAX, RAX);
+                        self.asm.jcc(Cc::S, unfit);
+                    }
+                }
             }
         }
     }
@@ -667,6 +710,7 @@ impl Gen<'_> {
     fn held(&mut self, r: Reg) -> Option<Int> {
         let i = self.ints.iter().position(|i| i.r == r)?;
         let int = self.ints.remove(i);
+        self.unsure |= int.unsure;
         self.ints.push(int);
         Some(int)
     }
@@ -678,7 +722,7 @@ impl Gen<'_> {
         let x = self.num(r, 1);
         let (at, whole) = (self.room(), self.small.has(r));
         self.convert(x, at, whole);
-        let int = Int { r, at, whole, low: I32.0, high: I32.1 };
+        let int = Int { r, at, whole, unsure: false, low: I32.0, high: I32.1 };
         self.ints.push(int);
         int
     }
@@ -699,7 +743,7 @@ impl Gen<'_> {
     fn made(&mut self, d: Reg, (low, high): (i64, i64)) {
         let at = self.room();
         self.asm.mov(at, RAX);
-        self.result = Some(Int { r: d, at, whole: true, low, high });
+        self.result = Some(Int { r: d, at, whole: true, unsure: self.unsure, low, high });
     }
     /// Keeps the result of arithmetic with integers, too, if that is of use.
     fn track(&mut self, op: u8, d: Reg, a: Reg, b: Result<Reg, i64>, pc: usize) {
@@ -725,7 +769,7 @@ impl Gen<'_> {
         }
         let (low, high) = (low as i64, high as i64);
         if low == high {
-            if low == 0 && op == 0x59 {
+            if low == 0 && op == 0x59 || self.unsure {
                 return;
             }
             self.result = Some(Int::fixed(d, low));
@@ -743,6 +787,19 @@ impl Gen<'_> {
 
     /// Writes the code that instructions share.
     fn shared(&mut self) {
+        for (l, pc) in std::mem::take(&mut self.unfit) {
+            self.asm.bind(l);
+            self.asm.int32(RAX, pc as u32);
+            self.asm.jmp(self.leave);
+        }
+        for (l, pc) in std::mem::take(&mut self.refused) {
+            self.asm.bind(l);
+            self.asm.load(RCX, ENTRY);
+            self.asm.int32(RDX, pc as u32);
+            self.call(calls::refuse as *const () as usize);
+            self.asm.int32(RAX, pc as u32);
+            self.asm.jmp(self.leave);
+        }
         for w in std::mem::take(&mut self.wides) {
             let part = self.part(0);
             self.asm.bind(w.from);
@@ -1229,6 +1286,132 @@ impl Gen<'_> {
 
     // ---- calls ---------------------------------------------------------
 
+    /// Does the work of a call in place.
+    fn quick(&mut self, vm: &mut Vm, pc: usize, d: Reg, f: Reg) {
+        let refuse = self.asm.label();
+        self.refused.push((refuse, pc));
+        self.refuse = Some(refuse);
+        let plans = self.plans;
+        match plans.get(&pc) {
+            Some(Plan::Native(to)) => self.native(d, f, *to),
+            Some(Plan::Script(s)) => self.script(vm, s, d, f),
+            None => self.asm.jmp(refuse),
+        }
+        if let Some(i) = &mut self.result {
+            i.unsure = true;
+        }
+        // Nothing would check these when coming from the interpreter.
+        self.result = self.result.filter(|i| i.at != NOWHERE);
+        self.refuse = None;
+    }
+    /// The object that a call is for, as a pointer in `rax`.
+    fn callee(&mut self, f: Reg, kind: i32) {
+        let refuse = self.exit();
+        self.object(f);
+        self.asm.alu_mem_int(CMP, false, M(RAX, KIND), kind);
+        self.asm.jcc(Cc::NE, refuse);
+        self.asm.load(RAX, M(RAX, KIND + 8));
+    }
+    /// Calls the function at `to`, which makes a number of numbers.
+    fn native(&mut self, d: Reg, f: Reg, to: usize) {
+        let refuse = self.exit();
+        self.callee(f, NATIVE_KIND);
+        self.asm.int64(RCX, to as u64);
+        self.asm.alu_mem(CMP, true, RCX, M(RAX, offset_of!(NativeFn, arith) as i32));
+        self.asm.jcc(Cc::NE, refuse);
+        let (a, b) = (f + 2, f + 3);
+        let which = crate::builtins::arith_of(to);
+        let how = match which.0 {
+            "imul" => {
+                let (mut x, mut y) = (self.int(a), self.int(b));
+                if x.value().is_some() {
+                    std::mem::swap(&mut x, &mut y);
+                }
+                self.put(RAX, x);
+                match y.value() {
+                    Some(v) => self.asm.mul_int(RAX, RAX, v as i32),
+                    None => self.asm.mul(RAX, y.at),
+                }
+                return self.bits_made(d, I32);
+            }
+            "floor" => 1,
+            "ceil" => 2,
+            "trunc" => 3,
+            "sqrt" => {
+                let x = self.num(a, 1);
+                self.asm.sse(0x51, 0, x);
+                return self.set_num(d, 0);
+            }
+            _ => 0,
+        };
+        let x = self.num(a, 0);
+        if how != 0 {
+            self.asm.round(0, x, how);
+            return self.set_num(d, 0);
+        }
+        self.asm.movaps(0, x);
+        if which.1 == 2 {
+            let y = self.num(b, 1);
+            self.asm.movaps(1, y);
+        }
+        self.call(to);
+        self.set_num(d, 0);
+    }
+    fn script(&mut self, vm: &mut Vm, s: &Script, d: Reg, f: Reg) {
+        let refuse = self.exit();
+        self.callee(f, CLOSURE_KIND);
+        self.asm.load32(RCX, vm_at(offset_of!(Vm, realm)));
+        self.asm.alu_mem(CMP, false, RCX, M(RAX, offset_of!(Closure, realm) as i32));
+        self.asm.jcc(Cc::NE, refuse);
+        self.asm.int64(RCX, Rc::as_ptr(&s.code) as u64 - RC as u64);
+        self.asm.alu_mem(CMP, true, RCX, M(RAX, offset_of!(Closure, code) as i32));
+        self.asm.jcc(Cc::NE, refuse);
+        if s.this {
+            self.asm.alu_mem_int(CMP, true, tag(f + 1), OBJ);
+            self.asm.jcc(Cc::NE, refuse);
+        }
+        let cached = s.ops.iter().any(|op| matches!(op, Op::GetProp { .. } | Op::GetGlobal { .. }));
+        let scoped = s.ops.iter().any(|op| matches!(op, Op::GetEnv { .. } | Op::GetEnvChecked { .. }));
+        if scoped {
+            self.asm.store(OUTER, ENV);
+            self.asm.load32(ENV, M(RAX, offset_of!(Closure, env) as i32));
+            self.asm.mul_int(ENV, ENV, size_of::<Env>() as i32);
+            self.asm.alu(PLUS, true, ENV, ENVS);
+        }
+        if cached {
+            self.asm.int64(CACHES, s.code.caches.as_ptr() as u64);
+        }
+        let none = vec![false; s.ops.len() + 1];
+        // SAFETY: the plan keeps the code and its instructions for as long as
+        // this takes, and what was there before gets put back.
+        let (code, ops) = unsafe { (&*Rc::as_ptr(&s.code), std::slice::from_raw_parts(s.ops.as_ptr(), s.ops.len())) };
+        let (code, ops) = (std::mem::replace(&mut self.code, code), std::mem::replace(&mut self.ops, ops));
+        let joins = std::mem::replace(&mut self.joins, none);
+        for (i, op) in s.ops.iter().enumerate() {
+            let after = flow::after(op, self.known);
+            self.unsure = false;
+            match (*op, s.natives.get(&i)) {
+                (Op::Quick { d, f, .. }, Some(&to)) => {
+                    self.native(d, f, to);
+                }
+                _ => self.op(vm, i, op),
+            }
+            flow::forget(op, |r| self.ints.retain(|i| i.r != r));
+            self.ints.extend(self.result.take());
+            self.ints.retain(|i| after.has(i.r));
+            self.known = after;
+            self.small = flow::small_after(op, self.small);
+        }
+        (self.code, self.ops, self.joins) = (code, ops, joins);
+        self.op(vm, 0, &Op::Move { d, s: s.result });
+        if cached {
+            self.asm.int64(CACHES, self.code.caches.as_ptr() as u64);
+        }
+        if scoped {
+            self.asm.load(ENV, OUTER);
+        }
+    }
+
     /// Calls a function that has machine code, too, with nothing else to do.
     fn call_op(&mut self, pc: usize, d: Reg, f: Reg, n: u16) {
         let slow = self.slow();
@@ -1636,6 +1819,7 @@ impl Gen<'_> {
         match *op {
             Op::New { .. } | Op::Super { .. } => self.help(pc, CALL()),
             Op::Call { d, f, n } => self.call_op(pc, d, f, n),
+            Op::Quick { d, f, .. } => self.quick(vm, pc, d, f),
             Op::Return { s } => self.return_op(vm.stack.0.as_ptr() as usize, s),
             Op::Move { d, s } => {
                 self.result = self.held(s).map(|i| Int { r: d, ..i });
@@ -1868,13 +2052,13 @@ impl Gen<'_> {
                 self.asm.load(RAX, ENTRY);
                 let taken = offset_of!(Entry, taken) as i32;
                 self.asm.store8(M(RAX, taken), 0);
-                self.help(pc, STEP());
+                self.help(pc, calls::step_of(&self.code.ops[pc]));
                 self.asm.load8(RAX, M(RCX, taken));
                 self.asm.test(false, RAX, RAX);
                 self.asm.jcc(Cc::NE, self.places[to as usize]);
                 self.asm.bind(end);
             }
-            _ if self.steps => self.help(pc, STEP()),
+            _ if self.steps => self.help(pc, calls::step_of(&self.code.ops[pc])),
             _ => {
                 let slow = self.slow();
                 self.asm.jmp(slow);

@@ -209,6 +209,19 @@ fn bigint(vm: &mut Vm) {
 
 // ---- Math -------------------------------------------------------------
 
+/// The functions that make numbers of numbers, by address: what they are
+/// called and how many they take.
+static ARITH: std::sync::RwLock<std::collections::BTreeMap<usize, (&'static str, u8)>> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+fn named(f: Arith, name: &'static str, takes: u8) {
+    if let Ok(mut all) = ARITH.write() {
+        all.entry(f as usize).or_insert((name, takes));
+    }
+}
+pub fn arith_of(f: usize) -> (&'static str, u8) {
+    ARITH.read().ok().and_then(|all| all.get(&f).copied()).unwrap_or(("", 2))
+}
+
 fn math(vm: &mut Vm) {
     let m = vm.new_object();
     use std::f64::consts::*;
@@ -237,6 +250,7 @@ fn math(vm: &mut Vm) {
                     v => vm.to_number(v).map(|n| Value::Num(f(n))),
                 }
             });
+            named(quick, $name, 1);
             vm.as_arith(f, 1, quick);
         })* };
     }
@@ -260,6 +274,7 @@ fn math(vm: &mut Vm) {
     extern "win64" fn quick_pow(a: f64, b: f64) -> f64 {
         power(a, b)
     }
+    named(quick_pow, "pow", 2);
     vm.as_arith(pow, 2, quick_pow);
     let imul = vm.method(m, "imul", 2, |vm, _, args| {
         Ok(Value::Num(vm.to_int32(arg(args, 0))?.wrapping_mul(vm.to_int32(arg(args, 1))?) as f64))
@@ -267,6 +282,7 @@ fn math(vm: &mut Vm) {
     extern "win64" fn quick_imul(a: f64, b: f64) -> f64 {
         number::to_int32(a).wrapping_mul(number::to_int32(b)) as f64
     }
+    named(quick_imul, "imul", 2);
     vm.as_arith(imul, 2, quick_imul);
     extern "win64" fn quick_max(a: f64, b: f64) -> f64 {
         // Something added to NaN is NaN, and the zeros make a positive one.
@@ -277,6 +293,8 @@ fn math(vm: &mut Vm) {
     }
     let max = vm.method(m, "max", 2, |vm, _, args| extreme(vm, args, f64::NEG_INFINITY, |a, b| b > a || a == 0.0 && b == 0.0 && a.is_sign_negative()));
     let min = vm.method(m, "min", 2, |vm, _, args| extreme(vm, args, f64::INFINITY, |a, b| b < a || a == 0.0 && b == 0.0 && b.is_sign_negative()));
+    named(quick_max, "max", 2);
+    named(quick_min, "min", 2);
     vm.as_arith(max, 2, quick_max);
     vm.as_arith(min, 2, quick_min);
     vm.method(m, "hypot", 2, |vm, _, args| {

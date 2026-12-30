@@ -61,6 +61,12 @@ impl Entry {
     }
 }
 
+/// Takes note of a call that could not be done in place.
+pub extern "win64" fn refuse(e: &mut Entry, pc: u32) {
+    // SAFETY: as below.
+    unsafe { (*e.code).heat.mix(pc as usize) };
+}
+
 /// Runs a call, `new` or `return`.
 pub extern "win64" fn call(e: &mut Entry, pc: u32) -> usize {
     // SAFETY: the interpreter made the entry for this very purpose, and uses
@@ -245,8 +251,65 @@ pub fn has_step(op: &Op) -> bool {
     )
 }
 
-/// Runs one instruction like the interpreter would.
-pub extern "win64" fn step(e: &mut Entry, pc: u32) -> usize {
+/// The common instructions have a function of their own each, which does not
+/// have to find out what to do. These are their numbers.
+#[inline(always)]
+fn kind(op: &Op) -> u8 {
+    match op {
+        Op::Closure { .. } => 1,
+        Op::Push { .. } => 2,
+        Op::Array { .. } => 3,
+        Op::Object { .. } => 4,
+        Op::Iter { .. } => 5,
+        Op::IterNext { .. } => 6,
+        Op::IterClose { .. } => 7,
+        Op::PushEnv { .. } => 8,
+        Op::PopEnv => 9,
+        Op::CloneEnv => 10,
+        Op::Try { .. } => 11,
+        Op::EndTry => 12,
+        Op::ToStr { .. } => 13,
+        Op::GetProp { .. } => 14,
+        Op::GetElem { .. } => 15,
+        Op::SetProp { .. } => 16,
+        Op::InitProp { .. } => 17,
+        Op::SetElem { .. } => 18,
+        Op::Add { .. } => 19,
+        Op::TypeOf { .. } => 20,
+        _ => 0,
+    }
+}
+/// The function that runs an instruction.
+pub fn step_of(op: &Op) -> usize {
+    let f: extern "win64" fn(&mut Entry, u32) -> usize = match kind(op) {
+        1 => step::<1>,
+        2 => step::<2>,
+        3 => step::<3>,
+        4 => step::<4>,
+        5 => step::<5>,
+        6 => step::<6>,
+        7 => step::<7>,
+        8 => step::<8>,
+        9 => step::<9>,
+        10 => step::<10>,
+        11 => step::<11>,
+        12 => step::<12>,
+        13 => step::<13>,
+        14 => step::<14>,
+        15 => step::<15>,
+        16 => step::<16>,
+        17 => step::<17>,
+        18 => step::<18>,
+        19 => step::<19>,
+        20 => step::<20>,
+        _ => step::<0>,
+    };
+    f as usize
+}
+
+/// Runs one instruction like the interpreter would. It is of the kind `K`
+/// unless that is 0.
+extern "win64" fn step<const K: u8>(e: &mut Entry, pc: u32) -> usize {
     // SAFETY: as above.
     let (vm, code) = unsafe { (&mut *e.vm, &*e.code) };
     let pc = pc as usize;
@@ -255,10 +318,10 @@ pub extern "win64" fn step(e: &mut Entry, pc: u32) -> usize {
         return e.exit(pc);
     }
     vm.heap.temps.truncate(e.temps);
-    if matches!(code.ops[pc], Op::PushEnv { .. } | Op::PopEnv | Op::CloneEnv) {
+    if (K == 0 || kind(&code.ops[pc]) == K) && matches!(code.ops[pc], Op::PushEnv { .. } | Op::PopEnv | Op::CloneEnv) {
         e.moved = true;
     }
-    match one(vm, code, e.base, pc) {
+    match one::<K>(vm, code, e.base, pc) {
         Ok(After::Next) => e.done(vm),
         Ok(After::Jump) => {
             e.taken = true;
@@ -277,7 +340,12 @@ enum After {
     Leave,
 }
 
-fn one(vm: &mut Vm, code: &Code, base: usize, pc: usize) -> Result<After, Value> {
+#[inline(always)]
+fn one<const K: u8>(vm: &mut Vm, code: &Code, base: usize, pc: usize) -> Result<After, Value> {
+    if K != 0 && kind(&code.ops[pc]) != K {
+        // SAFETY: `step_of` chose by this instruction, and code never changes.
+        unsafe { std::hint::unreachable_unchecked() };
+    }
     let r = |vm: &Vm, r: Reg| vm.stack[base + r as usize].read();
     let env = vm.frames.last().map_or(NO_ENV, |f| f.env);
     let (d, v) = match code.ops[pc] {

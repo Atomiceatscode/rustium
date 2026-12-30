@@ -282,7 +282,7 @@ fn inline_source(core: &mut Core, text: &str, ways: Rc<Ways>) -> Rc<Source> {
             first_line = i.line(&mut core.line).saturating_sub(text.matches('\n').count() as u32).max(1);
         }
     }
-    Rc::new(Source { text: text.into(), url, base: core.base.to_string(), host: Some(ways), first_line, lines: Default::default() })
+    Rc::new(Source { text: text.into(), url, base: core.base.to_string(), host: Some(ways), first_line, lines: Default::default(), before: Default::default() })
 }
 
 /// Makes the entry for a script and sends its request.

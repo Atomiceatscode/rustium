@@ -91,6 +91,7 @@ fn facts(op: &Op) -> Facts {
         | Op::Or { d, a, b }
         | Op::Xor { d, a, b } => f([Some(a), Some(b)], Some((d, true))),
         Op::Exp { d, .. } | Op::Plus { d, .. } => f([None; 2], Some((d, true))),
+        Op::Quick { d, num, .. } => f([None; 2], Some((d, num))),
         Op::Lt { d, a, b } | Op::Gt { d, a, b } | Op::Le { d, a, b } | Op::Ge { d, a, b } => f([Some(a), Some(b)], Some((d, false))),
         Op::AddInt { d, a: s, .. } | Op::Inc { d, s } | Op::Dec { d, s } | Op::ToNumeric { d, s } | Op::Neg { d, s } | Op::BitNot { d, s } => {
             f([Some(s), None], Some((d, true)))
@@ -181,7 +182,7 @@ pub fn after(op: &Op, mut known: Set) -> Set {
     let f = facts(op);
     f.learn.iter().flatten().for_each(|&r| known.set(r, true));
     // The registers of the called function begin with the arguments.
-    if let Op::Call { f, .. } | Op::New { f, .. } | Op::Super { f, .. } = *op {
+    if let Op::Call { f, .. } | Op::New { f, .. } | Op::Super { f, .. } | Op::Quick { f, .. } = *op {
         (f..MOST as u16).for_each(|r| known.set(r, false));
     }
     if let Some((d, num)) = f.write {
@@ -197,24 +198,25 @@ pub fn numbers(ops: &[Op]) -> Vec<Set> {
 
 /// Those that are integers of 32 bits if they are numbers.
 pub fn small(ops: &[Op]) -> Vec<Set> {
-    spread(ops, |op, mut small| {
-        if let Op::Move { d, s } = *op {
-            small.set(d, small.has(s));
-            return small;
-        }
-        forget(op, |r| small.set(r, false));
-        if let Op::Int { d, .. }
-        | Op::Shl { d, .. }
-        | Op::Shr { d, .. }
-        | Op::And { d, .. }
-        | Op::Or { d, .. }
-        | Op::Xor { d, .. }
-        | Op::BitNot { d, .. } = *op
-        {
-            small.set(d, true);
-        }
-        small
-    })
+    spread(ops, small_after)
+}
+pub fn small_after(op: &Op, mut small: Set) -> Set {
+    if let Op::Move { d, s } = *op {
+        small.set(d, small.has(s));
+        return small;
+    }
+    forget(op, |r| small.set(r, false));
+    if let Op::Int { d, .. }
+    | Op::Shl { d, .. }
+    | Op::Shr { d, .. }
+    | Op::And { d, .. }
+    | Op::Or { d, .. }
+    | Op::Xor { d, .. }
+    | Op::BitNot { d, .. } = *op
+    {
+        small.set(d, true);
+    }
+    small
 }
 
 /// The registers an instruction writes.
@@ -222,7 +224,7 @@ pub fn forget(op: &Op, mut f: impl FnMut(Reg)) {
     if let Op::Move { d, .. } = *op {
         return f(d);
     }
-    if let Op::Call { f: first, .. } | Op::New { f: first, .. } | Op::Super { f: first, .. } = *op {
+    if let Op::Call { f: first, .. } | Op::New { f: first, .. } | Op::Super { f: first, .. } | Op::Quick { f: first, .. } = *op {
         (first..MOST as u16).for_each(&mut f);
     }
     let facts = facts(op);

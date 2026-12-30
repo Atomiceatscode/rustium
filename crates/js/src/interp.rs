@@ -362,7 +362,7 @@ impl Vm {
                             set!(d, tri!(self.add(x, y)))
                         }
                     },
-                    Op::BinAny { .. } | Op::JumpAny { .. } => unreachable!("only machine code is made of these"),
+                    Op::BinAny { .. } | Op::JumpAny { .. } | Op::Quick { .. } => unreachable!("only machine code is made of these"),
                     Op::Sub { d, a, b } => arith!(*op, d, a, b, |x, y| x - y),
                     Op::Mul { d, a, b } => arith!(*op, d, a, b, |x, y| x * y),
                     Op::Div { d, a, b } => arith!(*op, d, a, b, |x, y| x / y),
@@ -2033,6 +2033,7 @@ impl Vm {
         self.heap.touch(o);
         let obj = &mut self.heap.objs[o.i()];
         if let (Kind::Array { len, .. }, Elems::Dense(e)) = (&mut obj.kind, &mut obj.elems) {
+            crate::object::make_room(e, e.len() + 1);
             e.push(v);
             *len += 1;
             self.heap.allocated += 16;
@@ -2047,6 +2048,7 @@ impl Vm {
         let plain = obj.extensible && !obj.is_proto && !self.indexed_protos;
         if let (Kind::Array { len, fixed: false }, Elems::Dense(e), true) = (&mut obj.kind, &mut obj.elems, plain) {
             if *len as f64 == k && e.len() == *len as usize && *len < u32::MAX - 1 {
+                crate::object::make_room(e, e.len() + 1);
                 e.push(v);
                 *len += 1;
                 self.heap.allocated += 16;

@@ -17,6 +17,8 @@ mod calls;
 #[cfg(target_arch = "x86_64")]
 mod flow;
 #[cfg(target_arch = "x86_64")]
+mod inline;
+#[cfg(target_arch = "x86_64")]
 mod gen;
 mod memory;
 
@@ -104,6 +106,7 @@ pub struct Compiled {
     base: *const u8,
     /// How far into an entry the part is that all frames share.
     inside: usize,
+    _inlined: Vec<std::rc::Weak<Code>>,
     _chunk: Rc<memory::Chunk>,
 }
 
@@ -265,11 +268,17 @@ fn compile(vm: &mut Vm, code: &Code) -> Option<Box<Compiled>> {
         }
         op => op,
     };
-    let ops: Vec<Op> = code.ops.iter().enumerate().map(any).collect();
-    let gen::Output { bytes, entries, inside, quick } = gen::generate(vm, code, &ops)?;
+    let mut ops: Vec<Op> = code.ops.iter().enumerate().map(any).collect();
+    let plans = inline::plans(vm, code, &mixed);
+    for (&pc, plan) in &plans {
+        if let Op::Call { d, f, n } = ops[pc] {
+            ops[pc] = Op::Quick { d, f, n, num: inline::is_number(plan) };
+        }
+    }
+    let gen::Output { bytes, entries, inside, quick } = gen::generate(vm, code, &ops, &plans)?;
     let (base, chunk) = vm.machine_code.add(&bytes)?;
     code.heat.quick.set(quick.map_or(0, |q| base as usize + q));
-    Some(Box::new(Compiled { entries, base, inside, _chunk: chunk }))
+    Some(Box::new(Compiled { entries, base, inside, _chunk: chunk, _inlined: inline::held(&plans) }))
 }
 #[cfg(not(target_arch = "x86_64"))]
 fn compile(_: &mut Vm, _: &Code) -> Option<Box<Compiled>> {

@@ -621,6 +621,7 @@ fn push(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let o = vm.to_object(this)?;
     if !vm.indexed_protos {
         if let Some(v) = vm.simple(o) {
+            crate::object::make_room(v, v.len() + args.len());
             v.extend_from_slice(args);
             let n = v.len();
             vm.sync_len(o);

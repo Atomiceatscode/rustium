@@ -96,6 +96,7 @@ impl Object {
                 _ => 0,
             };
             if at <= v.len() + v.len() / 4 + MAX_GAP || at < room {
+                make_room(v, at + 1);
                 v.resize(at, Value::Empty);
                 v.push(value);
                 if let Kind::Array { len, .. } = &mut self.kind {
@@ -136,6 +137,27 @@ impl Object {
             Kind::Proxy { callable, .. } => *callable,
             _ => false,
         }
+    }
+}
+
+/// Makes room for elements up to `len`. Scripts that fill one long array often
+/// fill many, so once there was one, others grow in larger steps: moving them
+/// costs more than memory that nothing has touched.
+#[inline]
+pub(crate) fn make_room(v: &mut Vec<Value>, len: usize) {
+    if len > v.capacity() && v.capacity() >= 4096 {
+        more_room(v, len);
+    }
+}
+#[cold]
+fn more_room(v: &mut Vec<Value>, len: usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static LONGEST: AtomicUsize = AtomicUsize::new(0);
+    let double = v.capacity() * 2;
+    let room = if LONGEST.load(Relaxed) >= double * 2 { double * 2 } else { double };
+    if room >= len {
+        v.reserve_exact(room - v.len());
+        LONGEST.fetch_max(room, Relaxed);
     }
 }
 
