@@ -21,6 +21,8 @@ pub(crate) struct LiveIterator {
     pub root: NodeId,
     pub node: Cell<NodeId>,
     pub before: Cell<bool>,
+    /// The same while a filter looks at the next node.
+    pub next: Cell<Option<(NodeId, bool)>>,
 }
 
 /// What a mutation observer wants to know about a node.
@@ -155,6 +157,7 @@ impl Core {
         }
         match e.name.as_str() {
             "style" | "link" => self.refresh_sheet(n),
+            "meta" if self.viewport().schemes != (false, false) => self.read_schemes(),
             "base" => self.rebase(),
             "iframe" | "frame" => self.after.push_back(After::FrameGone(n)),
             "object" | "embed" if e.state.framed => self.after.push_back(After::FrameGone(n)),
@@ -555,7 +558,12 @@ impl Core {
             self.image_attribute(n, &name, old.as_deref(), new.as_deref());
         }
         match (element.as_str(), name.as_str()) {
-            ("meta", "content" | "name") if self.in_page(n) && self.doc.attr(n, "name").is_some() => self.read_meta(n),
+            ("meta", "content" | "name") if self.in_page(n) => {
+                self.read_schemes();
+                if self.doc.attr(n, "name").is_some() {
+                    self.read_meta(n);
+                }
+            }
             ("style" | "link", "media" | "type" | "rel" | "href" | "disabled") => self.refresh_sheet(n),
             ("style" | "link", "title") if self.sheet_of.contains_key(&n) => self.tree_changed(self.doc.root(n)),
             ("img" | "iframe" | "video" | "audio", "loading") if self.doc.element(n).is_some_and(|e| e.state.deferred) && !self.is_lazy(n) => {
@@ -678,30 +686,32 @@ impl Core {
         let doc = &self.doc;
         self.iterators.retain(|i| {
             let Some(i) = i.upgrade() else { return false };
-            if i.root == gone || !doc.contains(gone, i.node.get()) || !doc.contains(i.root, gone) {
-                return true;
-            }
             let last_in = |mut n: NodeId| {
                 while let Some(&c) = doc.children(n).last() {
                     n = c;
                 }
                 n
             };
-            if i.before.get() {
+            // Where a position goes when it is in what is removed.
+            let moved = |node: NodeId, before: bool| {
+            if i.root == gone || !doc.contains(gone, node) || !doc.contains(i.root, gone) {
+                return (node, before);
+            }
+            if before {
                 // The next node that stays, within the root.
                 let next = std::iter::successors(Some(gone), |&n| doc.parent(n))
                     .take_while(|&n| n != i.root)
                     .find_map(|n| doc.next_sibling(n));
                 if let Some(n) = next {
-                    i.node.set(n);
-                    return true;
+                    return (n, true);
                 }
-                i.before.set(false);
             }
-            i.node.set(match doc.prev_sibling(gone) {
-                Some(p) => last_in(p),
-                None => doc.parent(gone).unwrap_or(i.root),
-            });
+            (doc.prev_sibling(gone).map_or_else(|| doc.parent(gone).unwrap_or(i.root), last_in), false)
+            };
+            let (node, before) = moved(i.node.get(), i.before.get());
+            i.node.set(node);
+            i.before.set(before);
+            i.next.set(i.next.get().map(|(n, b)| moved(n, b)));
             true
         });
     }

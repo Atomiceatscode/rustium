@@ -20,6 +20,9 @@ const homeOf = (o) => { for (let p = o; p; p = Object.getPrototypeOf(p)) { const
 /** Whether something is of a class, of whatever realm. */
 const isA = (o, name) => { if (o === null || typeof o !== 'object') return false; const c = homeOf(o).classes[name]; return !!c && o instanceof c; };
 
+for (const n of ['EventTarget', 'Node', 'Element', 'HTMLElement', 'Document', 'ShadowRoot', 'Event', 'DOMException', 'DOMRect', 'DOMRectReadOnly', 'DOMPoint', 'DOMPointReadOnly', 'DOMQuad', 'DOMMatrix', 'DOMMatrixReadOnly', 'ImageBitmap'])
+  if (global[n]) { homes.set(global[n].prototype, HOME); HOME.classes[n] = global[n]; }
+
 const platform = new WeakSet();
 /** Whether an object is of one of the classes made here. */
 const isPlatform = (v) => { while ((v = Object.getPrototypeOf(v))) if (platform.has(v)) return true; return false; };
@@ -312,7 +315,7 @@ const origin = () => N.origin();
 
 let abortSignal, signalState;
 class AbortSignal extends EventTarget {
-  #s = { aborted: false, reason: undefined, steps: [], sources: null };
+  #s = { aborted: false, reason: undefined, steps: [], sources: null, dependents: [] };
   static { signalState = (s) => s.#s; }
   constructor(key = 0) { secret(key); super(); }
   static abort(reason = error('AbortError', 'signal is aborted without reason')) {
@@ -330,7 +333,9 @@ class AbortSignal extends EventTarget {
     const s = new AbortSignal(SECRET);
     signals = sequence(signals);
     for (const o of signals) if (o.aborted) { s.#s.aborted = true; s.#s.reason = o.reason; return s; }
-    for (const o of signals) o.#s.steps.push(() => abortSignal(s, o.reason));
+    // It depends on those that are not made of others themselves.
+    s.#s.sources = [...new Set(signals.flatMap((o) => o.#s.sources ?? [o]))];
+    for (const o of s.#s.sources) o.#s.dependents.push(s);
     return s;
   }
   get aborted() { return this.#s.aborted; }
@@ -341,10 +346,21 @@ N.handlers(AbortSignal.prototype, ['abort']);
 abortSignal = (signal, reason = error('AbortError', 'signal is aborted without reason')) => {
   const s = signalState(signal);
   if (s.aborted) return;
-  s.aborted = true; s.reason = reason;
-  const steps = s.steps; s.steps = [];
-  for (const f of steps) call(f);
-  N.fire(signal, 'abort');
+  // All of them know before any script hears of it.
+  const all = [signal];
+  for (const d of [signal, ...s.dependents]) {
+    const t = signalState(d);
+    if (t.aborted) continue;
+    t.aborted = true; t.reason = reason;
+    if (d !== signal) all.push(d);
+  }
+  s.dependents = [];
+  for (const d of all) {
+    const t = signalState(d), steps = t.steps;
+    t.steps = [];
+    for (const f of steps) call(f);
+    N.fire(d, 'abort');
+  }
 };
 register('onAbort', (signal, f) => { signalState(signal).steps.push(f); });
 expose('AbortSignal', AbortSignal);

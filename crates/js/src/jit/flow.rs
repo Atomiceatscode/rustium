@@ -187,7 +187,7 @@ pub fn after(op: &Op, mut known: Set) -> Set {
     let f = facts(op);
     f.learn.iter().flatten().for_each(|&r| known.set(r, true));
     // The registers of the called function begin with the arguments.
-    if let Op::Call { f, .. } | Op::New { f, .. } | Op::Super { f, .. } | Op::Quick { f, .. } = *op {
+    if let Op::Call { f, .. } | Op::CallSpread { f, .. } | Op::New { f, .. } | Op::Super { f, .. } | Op::Quick { f, .. } = *op {
         (f..MOST as u16).for_each(|r| known.set(r, false));
     }
     if let Some((d, num)) = f.write {
@@ -229,7 +229,7 @@ pub fn forget(op: &Op, mut f: impl FnMut(Reg)) {
     if let Op::Move { d, .. } = *op {
         return f(d);
     }
-    if let Op::Call { f: first, .. } | Op::New { f: first, .. } | Op::Super { f: first, .. } | Op::Quick { f: first, .. } = *op {
+    if let Op::Call { f: first, .. } | Op::CallSpread { f: first, .. } | Op::New { f: first, .. } | Op::Super { f: first, .. } | Op::Quick { f: first, .. } = *op {
         (first..MOST as u16).for_each(&mut f);
     }
     let facts = facts(op);

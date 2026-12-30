@@ -136,6 +136,7 @@ pub extern "win64" fn call(e: &mut Entry, pc: u32) -> usize {
                     (id, n) = (target, n + args.len());
                 }
             }
+            (id, n) = vm.redirect(id, at, n);
             match &vm.heap.objs[id.i()].kind {
                 Kind::Closure(c) if c.realm == vm.realm => match vm.enter(id, at, n, d, Value::Undefined, false) {
                     Ok(()) => e.arrive(vm),
@@ -156,6 +157,29 @@ pub extern "win64" fn call(e: &mut Entry, pc: u32) -> usize {
                     }
                 }
                 _ => e.exit(pc),
+            }
+        }
+        Op::CallSpread { d, f } => {
+            let at = base + f as usize + 2;
+            let (Value::Obj(id), Value::Obj(list)) = (vm.stack[at - 2], vm.stack[at]) else { return e.exit(pc) };
+            if !vm.is_callable(Value::Obj(id)) {
+                return e.exit(pc);
+            }
+            if vm.is_near(id) {
+                if let Some(n) = vm.lay_out(list, at) {
+                    return match vm.enter(id, at, n, d, Value::Undefined, false) {
+                        Ok(()) => e.arrive(vm),
+                        Err(x) => e.fail(x),
+                    };
+                }
+            }
+            let args = vm.array_items(Value::Obj(list));
+            match vm.call(Value::Obj(id), vm.stack[at - 1], &args) {
+                Ok(v) => {
+                    vm.stack[base + d as usize] = v;
+                    e.done(vm)
+                }
+                Err(x) => e.fail(x),
             }
         }
         Op::New { d, f, n } => {

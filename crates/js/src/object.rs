@@ -1060,6 +1060,16 @@ impl Vm {
         }
     }
     pub fn set_private(&mut self, o: Value, k: Value, v: Value) -> Res<()> {
+        if let (Value::Obj(o), Value::Sym(s)) = (o, k) {
+            let shape = self.heap.objs[o.i()].shape;
+            if let Some((slot, attrs)) = self.heap.shapes.find(shape, PropKey::Sym(s)) {
+                if attrs & W != 0 && attrs & ACCESSOR == 0 {
+                    self.heap.touch(o);
+                    self.heap.objs[o.i()].slots[slot] = v;
+                    return Ok(());
+                }
+            }
+        }
         let n = self.private_name(k);
         match self.private(o, k) {
             Some((_, _, Some(p))) if p.is_accessor() => match self.accessor_parts(p.value).1 {
@@ -1078,6 +1088,13 @@ impl Vm {
     }
     /// Adds a private field (3), method (0), getter (1) or setter (2).
     pub fn define_private(&mut self, o: Value, k: Value, v: Value, kind: u8) -> Res<()> {
+        if let (3, Value::Obj(o), Value::Sym(s)) = (kind, o, k) {
+            let obj = &self.heap.objs[o.i()];
+            if obj.extensible && obj.closed == 0 && self.heap.shapes.find(obj.shape, PropKey::Sym(s)).is_none() {
+                self.put(o, PropKey::Sym(s), v, W);
+                return Ok(());
+            }
+        }
         let n = self.private_name(k);
         let Some((o, key, own)) = self.private(o, k) else {
             return Err(self.type_error(format!("Cannot define private member {n} on a value that is not an object")));

@@ -344,9 +344,18 @@ pub struct Scope {
     pub size: Option<(f32, f32)>,
 }
 
+/// Which nodes have changed in some way that layout could be told about, by
+/// how many there were before. The first ones get forgotten.
+#[derive(Default, Clone, Debug)]
+struct Log {
+    start: u64,
+    nodes: Vec<NodeId>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     nodes: Vec<Node>,
+    log: RefCell<Log>,
     /// The document node that parsing, styles and layout are about. There
     /// are others for frames and those that scripts make.
     pub page: NodeId,
@@ -445,6 +454,7 @@ impl Document {
             marks: HashMap::default(),
             has_math: false,
             nodes: vec![root],
+            log: Default::default(),
             page: Self::ROOT,
             quirks: QuirksMode::NoQuirks,
             version: 1,
@@ -573,6 +583,7 @@ impl Document {
         } else if name == "class" {
             index_classes(&mut self.classes, value, id);
         }
+        self.log(id);
         let NodeData::Element(e) = &mut self.nodes[id.0 as usize].data else { return };
         e.rename();
         match e.attrs.iter_mut().find(|a| a.ns == Namespace::Null && a.name == name) {
@@ -595,6 +606,7 @@ impl Document {
     }
     /// Removes an attribute and returns it.
     pub fn remove_attr(&mut self, id: NodeId, ns: Namespace, name: &str) -> Option<Attribute> {
+        self.log(id);
         let NodeData::Element(e) = &mut self.nodes[id.0 as usize].data else { return None };
         let i = e.attrs.iter().position(|a| a.ns == ns && a.name == name)?;
         let old = e.attrs.remove(i);
@@ -650,11 +662,14 @@ impl Document {
     /// of the tree, and `None` if too many had it.
     pub fn called(&self, root: NodeId, text: &str) -> Option<Vec<NodeId>> {
         let (a, b) = (self.ids.get(text).map_or(&[][..], |l| l), self.named.get(text).map_or(&[][..], |l| l));
-        if a.len() + b.len() > 24 {
+        if a.len() + b.len() > 24.max(self.nodes.len() / 64) {
             return None;
         }
         let mut list: Vec<NodeId> = Vec::new();
         for &n in a.iter().chain(b) {
+            if list.len() > 24 {
+                return None;
+            }
             if !list.contains(&n) && (self.attr(n, "id") == Some(text) || self.attr(n, "name") == Some(text)) && self.root(n) == root {
                 let at = list.iter().position(|&o| self.precedes(n, o)).unwrap_or(list.len());
                 list.insert(at, n);
@@ -663,6 +678,12 @@ impl Document {
         Some(list)
     }
 
+    /// The elements that may have a class or had it once, wherever they are,
+    /// if there are few.
+    pub fn some_with_class(&self, class: &str) -> Option<impl Iterator<Item = NodeId> + '_> {
+        let all = self.classes.get(class);
+        all.is_none_or(|a| a.len() <= 48).then(|| all.into_iter().flatten().copied())
+    }
     /// The elements below `root` that may have a class, in the order of the
     /// tree, if there are so few that this is quicker than looking at all.
     pub fn with_class(&self, root: NodeId, class: &str) -> Option<Vec<NodeId>> {
@@ -692,7 +713,30 @@ impl Document {
     pub fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id.0 as usize]
     }
+    fn log(&self, id: NodeId) {
+        let mut l = self.log.borrow_mut();
+        l.nodes.push(id);
+        if l.nodes.len() > 1 << 15 {
+            l.nodes.drain(..1 << 14);
+            l.start += 1 << 14;
+        }
+    }
+    /// How many changes there were so far.
+    pub fn changes(&self) -> u64 {
+        let l = self.log.borrow();
+        l.start + l.nodes.len() as u64
+    }
+    /// The nodes that have changed since there were so many changes, unless
+    /// that is not known any more.
+    pub fn changed_since(&self, n: u64) -> Option<Vec<NodeId>> {
+        let l = self.log.borrow();
+        let mut all = l.nodes.get(n.checked_sub(l.start)? as usize..)?.to_vec();
+        all.sort_unstable_by_key(|n| n.0);
+        all.dedup();
+        Some(all)
+    }
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        self.log(id);
         self.version += 1;
         self.slot_version += 1;
         &mut self.nodes[id.0 as usize]
@@ -950,6 +994,7 @@ impl Document {
     pub fn set_look(&self, n: NodeId, bits: u8, on: bool) {
         if let Some(e) = self.element(n) {
             e.look.set(if on { e.look.get() | bits } else { e.look.get() & !bits });
+            self.log(n);
         }
     }
     /// The button that a drop-down has instead of the usual one.
@@ -1214,6 +1259,10 @@ impl Document {
     }
     /// Something other than the tree has changed what is in slots.
     pub fn slots_changed(&mut self) {
+        // It could be anywhere.
+        let l = self.log.get_mut();
+        l.start += l.nodes.len() as u64 + 1;
+        l.nodes.clear();
         self.version += 1;
         self.slot_version += 1;
     }
@@ -1294,6 +1343,23 @@ impl Document {
             }
         }
         Some(p)
+    }
+
+    /// Sorts nodes by where they are in what `root` shows, and drops others.
+    pub fn sorted(&self, root: NodeId, all: impl Iterator<Item = NodeId>) -> Vec<NodeId> {
+        let path = |n: NodeId| {
+            let (mut path, mut at) = (Vec::new(), n);
+            while at != root {
+                let p = self.flat_parent(at)?;
+                path.push(if self.has_shadow { self.flat_children(p).iter().position(|&c| c == at)? } else { self.index(at) });
+                at = p;
+            }
+            path.reverse();
+            Some((path, n))
+        };
+        let mut list: Vec<_> = all.filter_map(path).collect();
+        list.sort_unstable();
+        list.into_iter().map(|l| l.1).collect()
     }
 
     /// Everything that `root` shows, or would show.

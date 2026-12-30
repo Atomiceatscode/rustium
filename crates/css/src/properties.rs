@@ -27,6 +27,14 @@ pub fn supports(name: &str, value: &[Token]) -> bool {
     if name.starts_with("--") {
         return true;
     }
+    if crate::substitute::is_pending(value) {
+        return supports_arranged(name, value);
+    }
+    crate::grammar::arrange(&name.to_ascii_lowercase(), value).is_some_and(|v| supports_arranged(name, &v))
+}
+
+/// The same for a value that `arrange` gave.
+pub(crate) fn supports_arranged(name: &str, value: &[Token]) -> bool {
     let parent = ComputedStyle::default();
     let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts, sibling: (1, 1), is_root: false, element: None };
     let mut s = parent.clone();
@@ -34,7 +42,6 @@ pub fn supports(name: &str, value: &[Token]) -> bool {
     if crate::substitute::is_pending(value) {
         return longhands(&name).is_some() || copy(&mut s, &parent, &name).is_some();
     }
-    let Some(value) = &crate::grammar::arrange(&name, value) else { return false };
     let motion = name.starts_with("animation") || name.starts_with("transition");
     if motion && !name.contains("range") && !name.contains("trigger") {
         return crate::raw::store(&mut s, &name, value, &ctx).is_some();
@@ -1297,7 +1304,8 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
                 has.0 |= i == "light";
                 has.1 |= i == "dark";
             }
-            s.text_mut().dark = has.1 && (ctx.viewport.dark || !has.0);
+            let normal = matches!(value, [t] if t.is_ident("normal"));
+            s.text_mut().dark = if normal { ctx.viewport.is_dark_page() } else { has.1 && (ctx.viewport.dark || !has.0) };
             s.set_raw("color-scheme", Some(crate::grammar::arrange(name, value)?.into_owned().into()).filter(|_| !matches!(value, [t] if t.is_ident("normal"))));
             Some(())
         }

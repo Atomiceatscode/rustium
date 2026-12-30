@@ -3,7 +3,7 @@
 // WebGL. This part only runs once a page uses it. `T` has what the other
 // parts share.
 const { Object, Reflect, Map, WeakMap, TypeError, Event, setTimeout, secret, SECRET, expose, extend, error, need, dictionary, call,
-  isView, canvasOf, contextOf, offscreen, OffscreenCanvas, ImageData, imageBytes, ImageBitmap } = T;
+  isView, canvasOf, contextOf, offscreen, OffscreenCanvas, ImageData, isA, imageBytes, ImageBitmap } = T;
 
 // Names and their values in hexadecimal.
 const ONE = `DEPTH_BUFFER_BIT:100 STENCIL_BUFFER_BIT:400 COLOR_BUFFER_BIT:4000 POINTS:0 LINES:1 LINE_LOOP:2 LINE_STRIP:3 TRIANGLES:4 TRIANGLE_STRIP:5
@@ -194,8 +194,8 @@ N.glMethods(raw, false, true);
 /** Hands over something that a page can draw. */
 function picture(gl, where, sub, deep, place, format, type, source, method) {
   let how = 2, w, h;
-  if (source instanceof ImageData) [source, w, h] = imageBytes(source), how = 3;
-  else if (source instanceof OffscreenCanvas) source = offscreen(source);
+  if (isA(source, 'ImageData')) [source, w, h] = imageBytes(source), how = 3;
+  else if (isA(source, 'OffscreenCanvas')) source = offscreen(source);
   else if (source instanceof ImageBitmap) how = 4;
   else if (T.frames.is?.(source)) { if (T.frames.closed(source)) return N.glFail(gl, 0x502); source = T.frames.bitmap(source); how = 4; }
   else if (source === null || typeof source !== 'object') throw new TypeError(`Failed to execute '${method}' on '${gl[Symbol.toStringTag]}': Overload resolution failed.`);

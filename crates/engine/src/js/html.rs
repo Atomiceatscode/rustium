@@ -77,15 +77,27 @@ fn html(vm: &mut Vm, this: Value, names: &[&str]) -> Res<NodeId> {
 pub(crate) fn form_elements(core: &Core, form: NodeId) -> Vec<NodeId> {
     let doc = &core.doc;
     let names = ["button", "fieldset", "input", "object", "output", "select", "textarea"];
-    doc.around(form)
+    const KEY: &str = "\u{1}controls";
+    if let Some(l) = doc.found(form, false, KEY) {
+        return l;
+    }
+    // Elements of scripts become controls without a change to the document.
+    let mut steady = true;
+    let list: Vec<NodeId> = doc
+        .around(form)
         .into_iter()
         .filter(|&n| {
+            steady &= !doc.element(n).is_some_and(|e| e.name.contains('-'));
             doc.element(n).is_some_and(|e| {
                 (is_face(e) || names.iter().any(|x| e.is_html(x)))
                     && !(e.name == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")))
             }) && forms::form_of(doc, n) == Some(form)
         })
-        .collect()
+        .collect();
+    if steady {
+        doc.remember(form, false, KEY, &list);
+    }
+    list
 }
 
 pub(crate) fn set_checked(core: &mut Core, n: NodeId, on: bool) {
@@ -1496,6 +1508,12 @@ pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
                 let mut s = String::new();
                 for c in t.chars() {
                     if c == '\n' && keep.keeps_lines() {
+                        // A space before the end of a line is not seen.
+                        if s.is_empty() {
+                            trim_end(out);
+                        } else if s.ends_with(' ') {
+                            s.pop();
+                        }
                         s.push('\n');
                         after_space = true;
                     } else if matches!(c, ' ' | '\n' | '\t' | '\r') {
@@ -1789,6 +1807,15 @@ const ANY: &[M] = &[
                 (!v.is_undefined()).then(|| vm.truthy(v))
             }
             _ => None,
+        };
+        // Labels without a place in the order of focus pass it on.
+        let n = if core(vm).doc.is_html(n, "label") {
+            core(vm).settle_styles();
+            let core = core(vm);
+            let shown = core.styles.get(n).is_some_and(|s| s.display != Display::None);
+            if shown && is_focusable(core, n) { n } else { labeled_control(core, n).unwrap_or(n) }
+        } else {
+            n
         };
         core(vm).focus_look = look;
         interact::focus_element(vm, n, !still);

@@ -4,7 +4,7 @@
 // a page uses something of it. `T` has what the other parts share.
 const { Object, Reflect, Map, Set, WeakMap, TypeError, RangeError, SyntaxError, Promise, Event, EventTarget, Array, String, Number, Math, Date, JSON, Symbol, Uint8Array, BigInt, Blob, URL, AbortSignal,
   setTimeout, clearTimeout, queueMicrotask, secret, SECRET, expose, exposeStrict, extend, error, need, dictionary, call, sequence, usv, isView, abortSignal, captureSinks, newId, origin, consent, permissionsSeen, askFor, pairs, single, constants,
-  navigator, clipboard, isElement, baseURL, atob, btoa, DOMParser, isMedia, DOMException } = T;
+  navigator, clipboard, isElement, baseURL, atob, btoa, DOMParser, isMedia, DOMException, isA } = T;
 const out = {}, callable = (f) => typeof f === 'function';
 const illegal = () => new TypeError('Illegal invocation');
 const secure = global.isSecureContext;
@@ -560,7 +560,7 @@ if (secure) {
   class Touch {
     constructor(init) {
       if (!arguments.length) throw new TypeError("Failed to construct 'Touch': 1 argument required, but only 0 present.");
-      const d = read(init, 'TouchInit', [...NUMBERS.map((k) => [k, /^(force|radius|rot)/.test(k) ? flt : dbl, 0]), ['identifier', int, REQUIRED], ['target', (v) => { if (!(v instanceof EventTarget)) throw new TypeError("Failed to read the 'target' property from 'TouchInit': Failed to convert value to 'EventTarget'."); return v; }, REQUIRED]]);
+      const d = read(init, 'TouchInit', [...NUMBERS.map((k) => [k, /^(force|radius|rot)/.test(k) ? flt : dbl, 0]), ['identifier', int, REQUIRED], ['target', (v) => { if (!(isA(v, 'EventTarget'))) throw new TypeError("Failed to read the 'target' property from 'TouchInit': Failed to convert value to 'EventTarget'."); return v; }, REQUIRED]]);
       kept.set(this, d);
     }
   }

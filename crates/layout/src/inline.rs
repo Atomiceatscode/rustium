@@ -513,6 +513,8 @@ impl Layouter<'_> {
                         None => false,
                     };
                     let mut from = start;
+                    let size = s.text.font_size;
+                    let (tighter, mut room) = (s.text.letter_spacing.resolve(size) < 0.0 || s.text.word_spacing.resolve(size) < 0.0, 0.0);
                     for at in start + 1..=end {
                         let turns = levels.as_ref().is_some_and(|(l, _)| at != end && l[at] != l[at - 1]);
                         let bytes = f.text.as_bytes();
@@ -561,6 +563,12 @@ impl Layouter<'_> {
                             if let Some((i, ..)) = previous.filter(|_| before != 0.0) {
                                 out[i].space += before;
                             }
+                        }
+                        // Spacing never makes a text narrower than nothing.
+                        if tighter {
+                            shaped.width = shaped.width.max(-room);
+                            space = space.max(-room - shaped.width);
+                            room += shaped.width + space;
                         }
                         for g in &mut shaped.glyphs {
                             g.at = origin.get(g.at as usize).copied().unwrap_or(0);

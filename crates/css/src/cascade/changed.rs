@@ -45,11 +45,16 @@ impl Stylist {
     /// Gives the page other sheets, and marks the elements that this matters
     /// to. Returns nothing if it takes a new stylist.
     pub fn set_sheets(&mut self, sheets: &[Rc<Stylesheet>], doc: &Document, ctx: &MatchContext, touched: &mut Touched) -> Option<News> {
-        let lacks = |l: &[Rc<Stylesheet>], s: &Rc<Stylesheet>| !l.iter().any(|x| Rc::ptr_eq(x, s));
-        let gone: Vec<&Rc<Stylesheet>> = self.sheets.iter().filter(|s| lacks(sheets, s)).collect();
-        let come: Vec<&Rc<Stylesheet>> = sheets.iter().filter(|s| lacks(&self.sheets, s)).collect();
-        let stay = self.sheets.iter().filter(|s| !lacks(sheets, s));
-        let in_order = stay.eq_by_address(sheets.iter().filter(|s| !lacks(&self.sheets, s)));
+        // Pages may have thousands, as each rule that a script adds is one. Most
+        // are where they were.
+        let first = self.sheets.iter().zip(sheets).take_while(|(a, b)| Rc::ptr_eq(a, b)).count();
+        let known = |l: &[Rc<Stylesheet>]| l.iter().map(Rc::as_ptr).collect::<HashSet<_>>();
+        let (had, have) = (known(&self.sheets), known(sheets));
+        let gone: Vec<&Rc<Stylesheet>> = self.sheets[first..].iter().filter(|s| !have.contains(&Rc::as_ptr(s))).collect();
+        let come: Vec<&Rc<Stylesheet>> = sheets[first..].iter().filter(|s| !had.contains(&Rc::as_ptr(s))).collect();
+        let stay = self.sheets[first..].iter().filter(|s| have.contains(&Rc::as_ptr(s)));
+        let in_order = stay.eq_by_address(sheets[first..].iter().filter(|s| had.contains(&Rc::as_ptr(s))));
+        let more_only = first == self.sheets.len() && come.iter().all(|s| s.layers.is_empty() && s.rules.iter().all(|r| r.layer.is_none()));
         let none = Stylesheet::default();
         let same = if gone.len() == come.len() {
             gone.iter().zip(&come).all(|(a, b)| differ_in_simple(a, b) && (a.keyframes.is_empty() || a.keyframes == b.keyframes))
@@ -78,15 +83,26 @@ impl Stylist {
                 }
             }
         }
-        let new = Rules::author(sheets, &self.viewport);
-        let old = std::mem::replace(&mut self.author, new.clone());
+        let start = self.author.entries.len();
+        let added = more_only && Rules::extend(&mut self.author, &sheets[first..], &self.viewport);
+        let (old, new);
+        let changed: Vec<&Entry> = if added {
+            new = self.author.clone();
+            new.entries[start..].iter().collect()
+        } else {
+            new = Rules::author(sheets, &self.viewport);
+            old = std::mem::replace(&mut self.author, new.clone());
+            let (a, b) = (&old.entries, &new.entries);
+            let start = a.iter().zip(b).take_while(|(a, b)| is_same(a, b)).count();
+            let end = a[start..].iter().rev().zip(b[start..].iter().rev()).take_while(|(a, b)| is_same(a, b)).count();
+            a[start..a.len() - end].iter().chain(&b[start..b.len() - end]).collect()
+        };
         self.sheets = sheets.to_vec();
-        let (a, b) = (&old.entries, &new.entries);
-        let start = a.iter().zip(b).take_while(|(a, b)| is_same(a, b)).count();
-        let end = a[start..].iter().rev().zip(b[start..].iter().rev()).take_while(|(a, b)| is_same(a, b)).count();
-        let changed: Vec<&Entry> = a[start..a.len() - end].iter().chain(&b[start..b.len() - end]).collect();
         self.forget_moving();
-        self.features = OnceCell::new();
+        match self.features.get_mut() {
+            Some(f) if added => f.add_rules(&new.entries[start..]),
+            _ => self.features = OnceCell::new(),
+        }
         self.carousels = OnceCell::new();
         self.look_for_containers();
         let mut some = Rules::default();

@@ -1852,7 +1852,14 @@ fn matches_has(c: Combinator, s: &Selector, doc: &Document, n: NodeId, ctx: &Mat
     match c {
         Combinator::Slot | Combinator::Part => false,
         Combinator::Child if links.len() == 1 => doc.children(n).iter().any(|&d| is(d)),
-        Combinator::Descendant | Combinator::Child => doc.descendants(n).skip(1).any(is),
+        Combinator::Descendant | Combinator::Child => {
+            let class = s.compounds.first().and_then(|(l, _)| l.iter().find_map(|x| if let Simple::Class(c) = x { Some(c) } else { None }));
+            let few = class.filter(|_| doc.quirks != rustium_dom::QuirksMode::Quirks).and_then(|c| doc.some_with_class(&c.text));
+            match few {
+                Some(mut l) => l.any(|d| d != n && doc.contains(n, d) && is(d)),
+                None => doc.descendants(n).skip(1).any(is),
+            }
+        }
         Combinator::NextSibling | Combinator::LaterSibling => {
             let sib = doc.parent(n).map(|p| doc.children(p)).unwrap_or(&[]);
             let i = sib.iter().position(|&x| x == n).map_or(sib.len(), |i| i + 1);

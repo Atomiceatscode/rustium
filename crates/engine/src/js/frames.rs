@@ -360,7 +360,7 @@ pub(super) fn is_active_for(vm: &mut Vm, n: Option<NodeId>) -> bool {
     let realm = n.and_then(|n| realm_of_node(vm, n)).unwrap_or(vm.realm);
     is_active_in(vm, realm)
 }
-fn is_active_in(vm: &mut Vm, realm: u32) -> bool {
+pub(super) fn is_active_in(vm: &mut Vm, realm: u32) -> bool {
     let l = &frames(vm).contexts;
     if l.is_empty() {
         return true;
@@ -447,7 +447,7 @@ pub(crate) fn is_container(core: &Core, n: NodeId) -> bool {
 /// An `<iframe>` was inserted, or its address has changed.
 pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
     let core_ = core(vm);
-    if !core_.in_page(n) || !is_container(core_, n) || !core_.scripting {
+    if !core_.in_page(n) || !is_container(core_, n) {
         return;
     }
     let known = core_.frames.of_element.get(&n).copied();

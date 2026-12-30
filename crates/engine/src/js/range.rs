@@ -729,13 +729,17 @@ fn iterate(vm: &mut Vm, this: Value, forward: bool) -> Res {
                 },
             };
         }
-        if d.shown.check(vm, n)? == Verdict::Accept {
-            break;
+        // The filter may take nodes out of the tree, even this one.
+        let outer = d.at.next.replace(Some((n, before)));
+        let verdict = d.shown.check(vm, n);
+        let now = d.at.next.replace(outer).unwrap_or((n, before));
+        if verdict? == Verdict::Accept {
+            d.at.node.set(now.0);
+            d.at.before.set(now.1);
+            return Ok(wrap(vm, n));
         }
+        (n, before) = now;
     }
-    d.at.node.set(n);
-    d.at.before.set(before);
-    Ok(wrap(vm, n))
 }
 
 fn walker(vm: &mut Vm, this: Value) -> Res<Rc<Walker>> {
@@ -893,10 +897,20 @@ pub(super) const DEFS: &[Def] = &[
         class: c::STATIC_RANGE,
         ctor: Some((1, |vm, _, args| {
             let mut ends = [(page(vm), 0); 2];
+            for n in ["endContainer", "endOffset", "startContainer", "startOffset"] {
+                if member(vm, arg(args, 0), n)?.is_undefined() {
+                    let what = super::call_context(vm);
+                    return Err(vm.type_error(format!("{what}: Failed to read the '{n}' property from 'StaticRangeInit': Required member is undefined.")));
+                }
+            }
             for (e, (n, o)) in ends.iter_mut().zip([("startContainer", "startOffset"), ("endContainer", "endOffset")]) {
                 let v = member(vm, arg(args, 0), n)?;
                 let o = member(vm, arg(args, 0), o)?;
-                *e = (node_arg(vm, &[v], 0)?, vm.to_uint32(o)?);
+                let of = if super::collection::attr_of(vm, v).is_some() { None } else { Some(node_arg(vm, &[v], 0)?) };
+                let Some(n) = of.filter(|&n| !matches!(core(vm).doc.node(n).data, NodeData::Doctype { .. })) else {
+                    return Err(super::failed(vm, "InvalidNodeTypeError", "Neither a doctype nor an attribute can be a boundary point."));
+                };
+                *e = (n, vm.to_uint32(o)?);
             }
             construct(vm, c::STATIC_RANGE, 0, Some(Rc::new(StaticData(ends[0], ends[1]))))
         })),
@@ -1272,7 +1286,7 @@ pub(super) const DEFS: &[Def] = &[
             M::Fn("createNodeIterator", 1, |vm, _, args| {
                 let root = node_arg(vm, args, 0)?;
                 let shown = Shown::new(vm, args)?;
-                let at = Rc::new(LiveIterator { root, node: Cell::new(root), before: Cell::new(true) });
+                let at = Rc::new(LiveIterator { root, node: Cell::new(root), before: Cell::new(true), next: Cell::new(None) });
                 core(vm).iterators.push(Rc::downgrade(&at));
                 Ok(Value::Obj(new_object(vm, c::NODE_ITERATOR, 0, Some(Rc::new(Iterator_ { shown, at })))))
             }),

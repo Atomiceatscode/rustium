@@ -229,7 +229,16 @@ pub(crate) fn iterator_step(vm: &mut Vm, this: Value, set: bool) -> Res<Option<V
         let r = match kind {
             IterKind::Keys => k,
             IterKind::Values => v,
-            IterKind::Entries => Value::Obj(vm.new_array(vec![k, v])),
+            IterKind::Entries => {
+                let list = vm.array_for(2);
+                let o = &mut vm.heap.objs[list.i()];
+                if let (Elems::Dense(l), Kind::Array { len, .. }) = (&mut o.elems, &mut o.kind) {
+                    l.extend_from_slice(&[k, v]);
+                    *len = 2;
+                }
+                vm.heap.allocated += 32;
+                Value::Obj(list)
+            }
         };
         return Ok(Some(r));
     }

@@ -3,6 +3,8 @@
 //! [`layout_document`] produces a tree of positioned [`Fragment`]s. Every
 //! fragment's position is relative to the border box of its parent.
 
+mod kids;
+mod patch;
 mod again;
 mod align;
 mod anchor;
@@ -43,6 +45,7 @@ pub use palette::FontNames;
 pub use fonts::{ColorLayer, FaceId, FontContext, FontMetrics, Glyph, PageUnits, ShapedText, WebFont, WebFontSource};
 pub use rustybuzz::ttf_parser::OutlineBuilder;
 
+pub use kids::{marks, Kids};
 use boxes::ControlSize;
 pub use decor::{decoration, Decoration, LineLook, Marks, UnderlinePlace};
 use rustium_css::flow::Turn;
@@ -94,9 +97,9 @@ pub struct Fragment {
     /// The pseudo-element that this is the box of.
     pub of: Option<(NodeId, PseudoElement)>,
     pub kind: FragmentKind,
-    pub children: Vec<Fragment>,
+    pub children: Kids,
     /// The `foreignObject` elements inside an SVG element.
-    pub foreign: Vec<Fragment>,
+    pub foreign: Kids,
     /// Positioned relative to the viewport rather than the page.
     pub fixed: bool,
     /// Where its box comes in the document. Boxes on the same layer are
@@ -456,32 +459,44 @@ pub fn layout_document(
     width: f32,
     height: f32,
     kept: &mut Kept,
-    old: Option<Fragment>,
+    mut old: Option<Fragment>,
 ) -> Option<Fragment> {
     placed.clear();
     let all = styles;
-    let (mut tree, root) = BoxTree::build(doc, styles, bars, &mut kept.derived)?;
-    combine::squeeze(&mut tree, fonts);
-    initial::enlarge(&mut tree, fonts);
-    let quirks = doc.quirks == QuirksMode::Quirks;
-    if quirks {
-        fill_viewport(doc, &mut tree, root, width, height);
-    }
-    fill_drawing(doc, &mut tree, root, width, height);
-    framesets::place(doc, &mut tree, root, width, height);
-    let (styles, turn, course) = tree.orient(doc, root);
-    for t in std::mem::take(&mut tree.collapsing) {
-        let t = if let BoxKind::Turned(inner) = tree.get(t).kind { inner } else { t };
-        tree.collapse_borders(t);
-    }
     let view = (width, height);
-    let (width, height) = turn.inverse().size(view);
-    let of = tree.all().filter_map(|b| b.of.filter(|_| b.style.is_out_of_flow() && anchor::is_anchored(&b.style))).map(|o| o.0);
-    let origins = of.chain(bars.implicit.values().copied()).collect();
-    let images = &again::Watched { from: images, seen: Default::default() };
-    let keeps = again::can_keep(&tree, bars, turn);
+    let quirks = doc.quirks == QuirksMode::Quirks;
     let version = fonts.web_version;
-    let last = old.as_ref().filter(|_| keeps).and_then(|old| again::Again::new(kept, old, &tree, root, bars, images, quirks, version));
+    let images = &again::Watched { from: images, seen: Default::default() };
+    let known = if old.is_some() { kept.patch(doc, styles, bars, images, version, view) } else { None };
+    let same = known.is_some();
+    let ((tree, root), (styles, turn, course)) = match known {
+        // Nothing of this is unusual then.
+        Some(k) => (k, Default::default()),
+        None => {
+            let (mut tree, root) = BoxTree::build(doc, styles, bars, &mut kept.derived)?;
+            combine::squeeze(&mut tree, fonts);
+            initial::enlarge(&mut tree, fonts);
+            if quirks {
+                fill_viewport(doc, &mut tree, root, width, height);
+            }
+            fill_drawing(doc, &mut tree, root, width, height);
+            framesets::place(doc, &mut tree, root, width, height);
+            let oriented = tree.orient(doc, root);
+            for t in std::mem::take(&mut tree.collapsing) {
+                let t = if let BoxKind::Turned(inner) = tree.get(t).kind { inner } else { t };
+                tree.collapse_borders(t);
+            }
+            ((tree, root), oriented)
+        }
+    };
+    let (width, height) = turn.inverse().size(view);
+    let of = tree.all().filter(|_| !same).filter_map(|b| b.of.filter(|_| b.style.is_out_of_flow() && anchor::is_anchored(&b.style))).map(|o| o.0);
+    let origins = of.chain(bars.implicit.values().copied()).collect();
+    let keeps = same || again::can_keep(&tree, bars, turn);
+    if let Some(f) = old.as_mut().filter(|f| same && sticky::is_stuck(f)) {
+        sticky::put_back(f);
+    }
+    let last = old.as_ref().filter(|_| keeps).and_then(|old| again::Again::new(kept, old, &tree, root, bars, images, quirks, version, same));
     let mut l = Layouter {
         last: last.as_ref(),
         keeps,
@@ -545,7 +560,7 @@ pub fn layout_document(
     page.h = height.max(bottom);
     // Whatever is left is positioned against the initial containing block.
     // These boxes may in turn contain fixed ones.
-    pending.sort_by_key(|p| std::cmp::Reverse(p.id));
+    pending.sort_by_key(|p| std::cmp::Reverse((tree.get(p.id).order, p.id)));
     while let Some(mut p) = pending.pop() {
         if tree.get(p.id).node.and_then(|n| doc.element(n)).is_some_and(|e| e.state.layer != 0) {
             // The top layer starts from here too.
@@ -567,7 +582,7 @@ pub fn layout_document(
     let measured = std::mem::take(&mut l.measured);
     drop(l);
     drop(last);
-    kept.store(keeps, tree, measured, images.seen.take(), bars, quirks, version);
+    kept.store(keeps, tree, root, measured, images.seen.take(), doc, all, bars, view, version, same);
     Some(page)
 }
 
@@ -635,8 +650,8 @@ impl Fragment {
             split: None,
             of: None,
             kind: FragmentKind::Box,
-            children: Vec::new(),
-            foreign: Vec::new(),
+            children: Kids::new(),
+            foreign: Kids::new(),
             fixed: false,
             hidden: false,
             order: 0,
@@ -695,7 +710,7 @@ impl Fragment {
 /// The result of laying out a box's contents, in content-box coordinates.
 #[derive(Default)]
 struct Contents {
-    children: Vec<Fragment>,
+    children: Kids,
     pending: Vec<Pending>,
     height: f32,
     first_baseline: Option<f32>,
@@ -1179,10 +1194,26 @@ impl<'a> Layouter<'a> {
                         // The ratio does not make it smaller than its content.
                         let s = self.style(id);
                         if let Some(least) = h.filter(|_| s.min_height == Size::Auto && !s.is_scroll_container() && !(s.flex_wrap != FlexWrap::Nowrap && matches!(s.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse)) && self.has_ratio_height(id, &c, &e)) {
-                            let content = made(self, None).height + e.bp_v();
+                            // Children that take a part of the height know what the ratio makes.
+                            let tree = self.tree;
+                            let part = |c: &&BoxId| matches!(&tree.get(**c).style.height, Size::Lp(l) if l.has_pct());
+                            let replaced = |c: &&BoxId| matches!(tree.get(**c).kind, BoxKind::Replaced(_));
+                            let flows = || b.children.iter().filter(|c| !tree.get(**c).style.is_out_of_flow());
+                            let by_part = match b.kind {
+                                BoxKind::Flex => s.flex_wrap == FlexWrap::Nowrap && flows().any(|c| part(&c)),
+                                _ => flows().next().is_some() && flows().all(|c| part(&c) && replaced(&c)),
+                            };
+                            let content = if by_part {
+                                let k = made(self, ch);
+                                let all = k.children.iter().filter(|f| !f.style.is_out_of_flow()).map(|f| f.h + f.margin[TOP] + f.margin[BOTTOM]);
+                                let down = matches!(s.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse) && b.kind == BoxKind::Flex;
+                                e.bp_v() + if down { all.sum::<f32>() } else { all.fold(0.0, f32::max) }
+                            } else {
+                                made(self, None).height + e.bp_v()
+                            };
                             if content > least {
                                 let more = self.limit_height(id, content, c.cbh, &e, Some(content));
-                                (h, ch) = (Some(more), Some((more - e.bp_v()).max(0.0)));
+                                (h, ch) = (Some(more), if by_part { ch } else { Some((more - e.bp_v()).max(0.0)) });
                             }
                         }
                         let k = made(self, ch);
@@ -1473,7 +1504,7 @@ impl<'a> Layouter<'a> {
             .partition(|p| self.style(p.id).position == Position::Fixed && !transformed);
         f.pending = keep;
         // Text from right to left can have changed their order.
-        mine.sort_by_key(|p| p.id);
+        mine.sort_by_key(|p| (self.tree.get(p.id).order, p.id));
         let (bl, bt) = (e.border[LEFT] + e.bars[LEFT], e.border[TOP] + e.bars[TOP]);
         let (cbw, cbh) = (f.w - bl - e.border[RIGHT] - e.bars[RIGHT], f.h - bt - e.border[BOTTOM] - e.bars[BOTTOM]);
         let rtl = f.style.text.rtl;

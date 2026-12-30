@@ -72,7 +72,7 @@ impl Layouter<'_> {
         let margin = s.raw("shape-margin").and_then(|v| rustium_css::values::Cursor::new(v, Default::default()).lp());
         let margin = margin.map_or(0.0, |l| l.resolve(cw).max(0.0));
         // Shapes are about the page, whichever way lines go here.
-        let mut own = Fragment { children: Vec::new(), pending: Vec::new(), foreign: Vec::new(), x: 0.0, y: 0.0, ..f.clone() };
+        let mut own = Fragment { children: Kids::new(), pending: Vec::new(), foreign: Kids::new(), x: 0.0, y: 0.0, ..f.clone() };
         let t = b.frame;
         if !t.is_none() {
             own.style = Rc::new(s.turned(t));

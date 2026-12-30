@@ -46,7 +46,7 @@ intrinsics! {
     TemporalPlainYearMonth, TemporalPlainMonthDay, TemporalDuration,
     // Functions.
     PromiseCtor, ArrayCtor, RegExpCtor, SymbolCtor, ArrayBufferCtor, TypedArrayCtor, Eval, ArrayValues, ArrayIteratorNext,
-    GeneratorNext, PromiseThen, PromiseResolve, FunctionHasInstance, ThrowTypeError, RegExpExec, ObjectToString,
+    GeneratorNext, PromiseThen, PromiseResolve, FunctionHasInstance, ThrowTypeError, StrictCallee, RegExpExec, ObjectToString,
     MapIteratorNext, SetIteratorNext,
     CompileError, LinkError, RuntimeError, SuspendError, WasmSuspending, WasmModule, WasmInstance, WasmMemory, WasmTable, WasmGlobal, WasmTag, WasmException, WasmJsTag,
     DisposableStack, AsyncDisposableStack,
@@ -280,6 +280,8 @@ pub struct Vm {
     pub(crate) object_shape: ShapeId,
     /// What `arguments` looks like in functions that are not strict, by realm.
     pub(crate) arguments_shape: (u32, ShapeId),
+    /// The same for functions in strict mode.
+    pub(crate) strict_shape: (u32, ShapeId),
     /// The shape of what `exec` gives, in the realm it was made for.
     pub(crate) match_shape: (u32, ShapeId),
     pub(crate) array_shape: ShapeId,
@@ -380,6 +382,7 @@ impl Vm {
             lexicals: Vec::new(),
             constants: Vec::new(),
             arguments_shape: (u32::MAX, null),
+            strict_shape: (u32::MAX, null),
             match_shape: (u32::MAX, null),
             object_shape: null,
             array_shape: null,
@@ -702,12 +705,12 @@ impl Vm {
         }
         // The numbers of objects and realms are used again, so the shapes of a
         // realm that is gone must not be taken for those of another.
-        for s in [&mut self.arguments_shape, &mut self.match_shape] {
+        for s in [&mut self.arguments_shape, &mut self.strict_shape, &mut self.match_shape] {
             if retired.iter().any(|r| r.realm == s.0) {
                 s.0 = u32::MAX;
             }
         }
-        let mut pinned = vec![self.arguments_shape.1, self.match_shape.1, self.object_shape, self.array_shape, self.regexp_proto_shape];
+        let mut pinned = vec![self.arguments_shape.1, self.strict_shape.1, self.match_shape.1, self.object_shape, self.array_shape, self.regexp_proto_shape];
         pinned.extend(self.fn_shapes);
         for r in &self.parked {
             pinned.extend([r.object_shape, r.array_shape, r.regexp_proto_shape]);
@@ -1122,7 +1125,9 @@ impl Vm {
         });
         let usual = !code.strict && !(code.mapped.is_none() && !self.is_simple_sloppy(f));
         let values = Value::Obj(self.p(P::ArrayValues));
-        if let (true, (realm, shape)) = (usual, self.arguments_shape) {
+        let callee = Value::Obj(if usual { f } else { self.p(P::StrictCallee) });
+        {
+            let (realm, shape) = if usual { self.arguments_shape } else { self.strict_shape };
             if realm == self.realm {
                 // They all look the same at first.
                 let o = self.heap.new_obj(shape, Kind::Arguments { env: NO_ENV, mapped });
@@ -1131,7 +1136,7 @@ impl Vm {
                     Elems::Dense(l) => l.extend_from_slice(args),
                     e => *e = Elems::Dense(args.to_vec()),
                 }
-                obj.slots.extend_from_slice(&[Value::Num(args.len() as f64), Value::Obj(f), values]);
+                obj.slots.extend_from_slice(&[Value::Num(args.len() as f64), callee, values]);
                 self.heap.allocated += args.len() * 16 + 48;
                 return o;
             }
@@ -1139,17 +1144,10 @@ impl Vm {
         let o = self.new_with(Some(proto), Kind::Arguments { env: NO_ENV, mapped });
         self.heap[o].elems = Elems::Dense(args.to_vec());
         self.put(o, a::LENGTH.into(), Value::Num(args.len() as f64), WC);
-        if !usual {
-            let t = Value::Obj(self.p(P::ThrowTypeError));
-            let t = self.accessor(t, t);
-            self.put(o, a::CALLEE.into(), t, ACCESSOR);
-        } else {
-            self.put(o, a::CALLEE.into(), Value::Obj(f), WC);
-        }
+        self.put(o, a::CALLEE.into(), callee, if usual { WC } else { ACCESSOR });
         self.put(o, PropKey::Sym(SYM_ITERATOR), values, WC);
-        if usual {
-            self.arguments_shape = (self.realm, self.heap[o].shape);
-        }
+        let shape = if usual { &mut self.arguments_shape } else { &mut self.strict_shape };
+        *shape = (self.realm, self.heap[o].shape);
         o
     }
     /// Remembers what the getter of a property of the global object gives, which
@@ -1158,6 +1156,10 @@ impl Vm {
         let name = self.heap.atoms.intern(name);
         self.constants.push((name, self.lexicals.len() as u32));
         self.lexicals.push((v, true));
+    }
+    /// Forgets the constants of a page: a worker has no window or document.
+    pub fn drop_constants(&mut self) {
+        self.constants.clear();
     }
     fn is_simple_sloppy(&self, f: ObjId) -> bool {
         matches!(&self.heap[f].kind, Kind::Closure(c) if !c.func.strict && c.func.is_simple())

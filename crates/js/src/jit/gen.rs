@@ -372,7 +372,7 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op], plans: &HashMap<usize, Pla
         }
         held.push(g.ints.clone());
         g.asm.bind(g.places[pc]);
-        let calls = matches!(op, Op::Call { .. } | Op::New { .. } | Op::Super { .. } | Op::Return { .. });
+        let calls = matches!(op, Op::Call { .. } | Op::CallSpread { .. } | Op::New { .. } | Op::Super { .. } | Op::Return { .. });
         g.steps = has_step(op) || calls;
         g.after = known.get(pc + 1).copied().unwrap_or_default();
         if calls {
@@ -398,7 +398,7 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op], plans: &HashMap<usize, Pla
             }
             left.push((pc, l));
         }
-        if g.steps || matches!(op, Op::Quick { .. } | Op::Call { .. } | Op::New { .. } | Op::Super { .. }) {
+        if g.steps || matches!(op, Op::Quick { .. } | Op::Call { .. } | Op::CallSpread { .. } | Op::New { .. } | Op::Super { .. }) {
             entered[pc + 1] = true;
         }
         others.extend(g.other.take().map(|l| (pc, l, if calls { CALL() } else { calls::step_of(&code.ops[pc]) })));
@@ -453,7 +453,7 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op], plans: &HashMap<usize, Pla
     let mut inside = 0;
     for pc in 0..ops.len() {
         // Calls return right to machine code, which costs less.
-        let back = pc > 0 && matches!(ops[pc - 1], Op::Call { .. } | Op::New { .. } | Op::Super { .. });
+        let back = pc > 0 && matches!(ops[pc - 1], Op::Call { .. } | Op::CallSpread { .. } | Op::New { .. } | Op::Super { .. });
         if run[pc] >= if back || pc == 0 { 1 } else { 3 } && entered[pc] {
             entries[pc] = g.asm.code.len() as u32;
             inside = g.enter(pc, &known[pc], &held[pc]);

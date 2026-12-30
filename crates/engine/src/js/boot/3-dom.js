@@ -319,7 +319,7 @@ function autofill(e) {
 }
 for (const n of ['Input', 'Select', 'TextArea']) extend(cls(`HTML${n}Element`).prototype, { get autocomplete() { return autofill(this); }, set autocomplete(v) { this.setAttribute('autocomplete', v); } });
 {
-  const read = (e, k, other) => { const m = /^[ \t\n\f\r]*([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[-+]?\d+)?)/i.exec(e.getAttribute(k) ?? ''); return m ? Number(m[1]) : other; };
+  const read = (e, k, other) => { const m = /^[ \t\n\f\r]*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)/i.exec(e.getAttribute(k) ?? ''), n = m ? Number(m[1]) : NaN; return isFinite(n) ? n : other; };
   const within = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
   const proto = cls('HTMLMeterElement').prototype;
   const parts = {
@@ -355,7 +355,7 @@ class DataTransferItemList {
   add(data, type = undefined) {
     need(arguments, 1, 'add', 'DataTransferItemList');
     const l = draggedList.get(this);
-    if (data instanceof File) l.push({ file: data, type: data.type });
+    if (isA(data, 'File')) l.push({ file: data, type: data.type });
     else {
       if (type === undefined) throw new TypeError("Failed to execute 'add' on 'DataTransferItemList': parameter 1 is not of type 'File'.");
       type = `${type}`.toLowerCase();
@@ -400,7 +400,7 @@ class DataTransfer {
   }
 }
 exposeStrict('DataTransfer', DataTransfer);
-const givenData = (init, k) => { const d = init?.[k] ?? null; if (d !== null && !(d instanceof DataTransfer)) throw new TypeError(`Failed to read the '${k}' property: Failed to convert value to 'DataTransfer'.`); return d; };
+const givenData = (init, k) => { const d = init?.[k] ?? null; if (d !== null && !isA(d, 'DataTransfer')) throw new TypeError(`Failed to read the '${k}' property: Failed to convert value to 'DataTransfer'.`); return d; };
 class ClipboardEvent extends Event {
   #d;
   constructor(type, init = {}) { super(type, init); this.#d = givenData(init, 'clipboardData'); }
@@ -538,13 +538,13 @@ class ElementInternals {
   get willValidate() { return !barred(this.#face('willValidate')); }
   get validity() { const e = this.#face('validity'); let v = validities.get(e); if (!v) validities.set(e, v = new ValidityState(SECRET, e)); return v; }
   get validationMessage() { const e = this.#face('validationMessage'); return N.problems(e) ? custom.get(e)?.message ?? '' : ''; }
-  setFormValue(v) { need(arguments, 1, 'setFormValue', 'ElementInternals'); formValues.set(this.#face('', "execute 'setFormValue' on"), v === null || v === undefined ? null : typeof v === 'object' && (v instanceof FormData || v instanceof File) ? v : `${v}`); }
+  setFormValue(v) { need(arguments, 1, 'setFormValue', 'ElementInternals'); formValues.set(this.#face('', "execute 'setFormValue' on"), v === null || v === undefined ? null : typeof v === 'object' && (isA(v, 'FormData') || isA(v, 'File')) ? v : `${v}`); }
   setValidity(flags = {}, message = '', anchor = undefined) {
     const e = this.#face('', "execute 'setValidity' on"), any = REASONS.some((k) => flags?.[k]);
     message = `${message}`.replace(/\r\n?/g, '\n');
     if (any && !message) throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': The second argument should not be empty if one or more flags in the first argument are true.");
     if (anchor !== undefined) {
-      if (!(anchor instanceof HTMLElement)) throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': parameter 3 is not of type 'HTMLElement'.");
+      if (!isA(anchor, 'HTMLElement')) throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': parameter 3 is not of type 'HTMLElement'.");
       let up = anchor; while (up && up !== e) up = up.parentNode ?? up.host;
       if (!up) throw error('NotFoundError', "Failed to execute 'setValidity' on 'ElementInternals': The third argument should be a shadow-including descendant of the target element.");
     }
@@ -575,9 +575,9 @@ for (const [n, attr, many] of [['ariaActiveDescendantElement', 'aria-activedesce
   const take = (o, v) => {
     if (v === null || v === undefined) return null;
     const bad = () => { throw new TypeError(`Failed to set the '${n}' property on '${o}': ${many ? "Failed to convert value to 'Element'." : "Failed to convert value to 'Element'."}`); };
-    if (!many) return v instanceof Element ? [v] : bad();
+    if (!many) return isA(v, 'Element') ? [v] : bad();
     if (typeof v !== 'object' && !callable(v)) bad();
-    const l = sequence(v); for (const e of l) if (!(e instanceof Element)) bad();
+    const l = sequence(v); for (const e of l) if (!isA(e, 'Element')) bad();
     return l;
   };
   const show = (o, l) => many ? frozenList(o, n, l) : l?.[0] ?? null;

@@ -938,6 +938,22 @@ const NATIVES: &[M] = &[
             html::is_face(e) || c.early.contains(&n) && c.look_up(core.registry_of(n), e).is_some_and(|i| c.defs[i].associated)
         })))
     }),
+    // The elements whose values a form may send, in tree order.
+    M::Fn("formControls", 1, |vm, _, args| {
+        let form = node_arg(vm, args, 0)?;
+        let core = core(vm);
+        let c = &core.js.custom;
+        let root = core.doc.root(form);
+        let list = core.doc.descendants(root).filter(|&n| {
+            core.doc.element(n).is_some_and(|e| {
+                matches!(&*e.name, "button" | "input" | "select" | "textarea")
+                    || html::is_face(e)
+                    || c.early.contains(&n) && c.look_up(core.registry_of(n), e).is_some_and(|i| c.defs[i].associated)
+            }) && html::shown_form(core, n, n) == Some(form)
+        });
+        let list = list.collect();
+        Ok(super::collection::node_list(vm, list))
+    }),
     M::Fn("comesFrom", 2, super::event::comes_from),
     M::Fn("aimed", 1, |vm, _, args| {
         // What a reference to an element means, if there is one.

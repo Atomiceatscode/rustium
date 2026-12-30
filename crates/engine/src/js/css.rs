@@ -995,6 +995,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("sheetsOf", 1, |vm, _, args| {
             let root = node_arg(vm, args, 0)?;
             let core_ = core(vm);
+            if !core_.in_page(root) {
+                let styles: Vec<NodeId> = core_.doc.descendants(root).filter(|&n| core_.doc.is_html(n, "style")).collect();
+                styles.into_iter().for_each(|n| drop(core_.sheet_for(n)));
+            }
             let all = core_.sheet_order(root);
             let adopted = core_.adopted.get(&root).cloned().unwrap_or_default();
             let list = all.into_iter().filter(|s| !adopted.contains(s) && core_.slots[*s].loaded);
@@ -1004,8 +1008,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("sheetOf", 1, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;
             let core = core(vm);
-            Ok(match core.sheet_of.get(&n).filter(|&&s| core.slots[s].loaded) {
-                Some(s) => Value::Num(*s as f64),
+            Ok(match core.sheet_for(n).filter(|&s| core.slots[s].loaded) {
+                Some(s) => Value::Num(s as f64),
                 None => Value::Null,
             })
         }),
@@ -1034,7 +1038,9 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("sheetInfo", 1, |vm, _, args| {
             let i = slot_arg(vm, args)?;
             let s = &core(vm).slots[i];
-            let (source, href, media) = (s.source.to_string(), s.href.clone(), s.media_text.clone());
+            // The text is long, and few ask for it.
+            let wanted = matches!(arg(args, 1), Value::Bool(true));
+            let (source, href, media) = (if wanted { s.source.to_string() } else { String::new() }, s.href.clone(), s.media_text.clone());
             let (owner, disabled, imports, readable) = (s.owner, s.disabled, s.imports.clone(), s.clean);
             let title = s.title.clone();
             let imports = imports.into_iter().map(|i| Value::Num(i as f64)).collect();
@@ -1080,6 +1086,9 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let mut new = Vec::new();
             let mut spaces = rustium_css::selector::Namespaces::default();
             for p in &core(vm).slots[i].parts {
+                if p.namespaces.default.is_none() && p.namespaces.prefixes.is_empty() {
+                    continue;
+                }
                 if p.namespaces.default.is_some() {
                     spaces.default = p.namespaces.default.clone();
                 }

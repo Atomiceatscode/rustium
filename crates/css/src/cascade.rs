@@ -98,8 +98,8 @@ struct Rules {
 }
 
 impl Features {
-    fn add_rules(&mut self, r: &Rules) {
-        for e in &r.entries {
+    fn add_rules(&mut self, entries: &[Entry]) {
+        for e in entries {
             self.add(&e.selector);
             e.scopes.iter().for_each(|s| self.add_scope(s));
         }
@@ -274,6 +274,13 @@ impl Pseudos {
     }
 }
 
+/// The styles at some moment, for finding out which have changed since.
+#[derive(Default)]
+pub struct Noted {
+    own: Vec<Option<Rc<ComputedStyle>>>,
+    pseudo: QuickMap<(NodeId, PseudoElement), Rc<ComputedStyle>>,
+}
+
 #[derive(Default)]
 pub struct StyleTree {
     pub(crate) styles: Vec<Option<Rc<ComputedStyle>>>,
@@ -294,13 +301,53 @@ pub struct StyleTree {
     /// Those of them whose columns have markers.
     pub columned: std::collections::BTreeSet<NodeId>,
     pub(crate) body: Option<NodeId>,
+    /// The styles of the root and body as they were, and without what the
+    /// viewport took of them.
+    given: Vec<(NodeId, Rc<ComputedStyle>, Rc<ComputedStyle>)>,
 }
 
 impl StyleTree {
     /// All styles, with the elements that they or their pseudo-elements are of.
     pub fn all(&self) -> impl Iterator<Item = (NodeId, &Rc<ComputedStyle>)> {
-        let own = self.styles.iter().enumerate().filter_map(|(i, s)| Some((NodeId(i as u32), s.as_ref()?)));
-        own.chain(self.pseudo.all.iter().map(|(k, s)| (k.0, s)))
+        self.elements().chain(self.pseudo.all.iter().map(|(k, s)| (k.0, s)))
+    }
+    /// The styles of elements.
+    pub fn elements(&self) -> impl Iterator<Item = (NodeId, &Rc<ComputedStyle>)> {
+        self.styles.iter().enumerate().filter_map(|(i, s)| Some((NodeId(i as u32), s.as_ref()?)))
+    }
+    pub fn note(&self) -> Noted {
+        Noted { own: self.styles.clone(), pseudo: self.pseudo.all.clone() }
+    }
+    /// The elements whose styles, or those of whose pseudo-elements, are not
+    /// what was noted. Notes those instead.
+    pub fn changes(&self, old: &mut Noted) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let at = |o: &Option<Rc<ComputedStyle>>| o.as_ref().map_or(std::ptr::null(), Rc::as_ptr);
+        old.own.resize(self.styles.len().max(old.own.len()), None);
+        for (i, o) in old.own.iter_mut().enumerate() {
+            let new = self.styles.get(i).unwrap_or(&None);
+            if at(o) != at(new) {
+                o.clone_from(new);
+                out.push(NodeId(i as u32));
+            }
+        }
+        let mut found = 0;
+        for (k, s) in &self.pseudo.all {
+            match old.pseudo.get_mut(k) {
+                Some(o) if Rc::ptr_eq(o, s) => found += 1,
+                o => {
+                    found += o.is_some() as usize;
+                    out.push(k.0);
+                }
+            }
+        }
+        if found < old.pseudo.len() {
+            out.extend(old.pseudo.keys().filter(|k| !self.pseudo.contains_key(k)).map(|k| k.0));
+        }
+        if !out.is_empty() || found < old.pseudo.len() {
+            old.pseudo.clone_from(&self.pseudo.all);
+        }
+        out
     }
     /// A copy to compare with, without what `use` elements show.
     pub fn snapshot(&self) -> StyleTree {
@@ -315,12 +362,15 @@ impl StyleTree {
             carousels: self.carousels.clone(),
             columned: self.columned.clone(),
             body: self.body,
+            given: Vec::new(),
         }
     }
     /// Gives the root and body back what the viewport took.
     pub(crate) fn take_back(&mut self) {
+        self.given.clear();
         for (n, s) in std::mem::take(&mut self.own) {
-            self.styles[n.0 as usize] = Some(s);
+            let given = self.styles[n.0 as usize].replace(s.clone());
+            self.given.extend(given.map(|g| (n, s, g)));
         }
     }
     pub(crate) fn grow(&mut self, n: usize) {
@@ -360,8 +410,16 @@ impl StyleTree {
         };
         let mut body_style = body.and_then(|b| self.styles[b.0 as usize].take());
         self.own.push((root, root_style.clone()));
-        self.body = body;
         self.own.extend(body.zip(body_style.clone()));
+        let given = std::mem::take(&mut self.given);
+        if self.body == body && given.len() == self.own.len() && given.iter().zip(&self.own).all(|(g, o)| g.0 == o.0 && Rc::ptr_eq(&g.1, &o.1)) {
+            // It comes out as it did before.
+            for (n, _, s) in given {
+                self.styles[n.0 as usize] = Some(s);
+            }
+            return;
+        }
+        self.body = body;
         let b_bar = body_style.as_ref().and_then(|b| b.scrollbar);
         let r = Rc::make_mut(&mut root_style);
         let b = body_style.as_mut().map(Rc::make_mut);
@@ -450,7 +508,7 @@ impl Stylist {
             static HTML: Rc<Stylesheet> = Rc::new(Stylesheet::parse(HTML_CSS));
             static QUIRKS: Rc<Stylesheet> = Rc::new(Stylesheet::parse(QUIRKS_CSS));
         }
-        CACHE.with(|c| c.borrow_mut().retain(|_, c| Rc::strong_count(&c.rules) > 1));
+        Rules::drop_unused();
         let mut ua = Rules::default();
         ua.add(&UA.with(Rc::clone), ORIGIN_UA, &HashMap::default(), &viewport);
         if !xml {
@@ -561,7 +619,7 @@ impl Stylist {
         if new {
             // That rules which these replace stay in there only costs time.
             if let Some(f) = self.features.get_mut() {
-                f.add_rules(&rules);
+                f.add_rules(&rules.entries);
             }
             self.kinds.push(rules);
             self.look_for_containers();
@@ -618,7 +676,7 @@ impl Stylist {
             let all = [&self.ua, &*self.author]
                 .into_iter()
                 .chain(self.kinds.iter().map(|r| &**r));
-            all.for_each(|r| f.add_rules(r));
+            all.for_each(|r| f.add_rules(&r.entries));
             f
         })
     }
@@ -696,9 +754,33 @@ impl Rules {
         known.unwrap_or_else(|| {
             let rules = Rc::new(Rules::made_of(sheets, viewport));
             let c = Cached { viewport: *viewport, _sheets: sheets.to_vec(), rules: rules.clone() };
+            // Scripts that change rules one by one make many.
+            if CACHE.with(|c| c.borrow().len()) > 16 {
+                Rules::drop_unused();
+            }
             CACHE.with(|all| all.borrow_mut().insert(key, c));
             rules
         })
+    }
+    /// Forgets rules that no page has any more.
+    fn drop_unused() {
+        CACHE.with(|c| c.borrow_mut().retain(|_, c| Rc::strong_count(&c.rules) > 1));
+    }
+    /// Adds the rules of more sheets behind all others, if nobody else has
+    /// these rules. None of them may be in a layer.
+    fn extend(own: &mut Rc<Rules>, sheets: &[Rc<Stylesheet>], viewport: &Viewport) -> bool {
+        CACHE.with(|c| c.borrow_mut().retain(|_, c| !Rc::ptr_eq(&c.rules, own) || Rc::strong_count(&c.rules) > 2));
+        let Some(r) = Rc::get_mut(own) else { return false };
+        let from = r.entries.len();
+        for s in sheets {
+            r.add(s, ORIGIN_AUTHOR, &HashMap::default(), viewport);
+        }
+        let new = Asks::of(&r.entries[from..]);
+        r.asks.sized |= new.sized;
+        r.asks.styled |= new.styled;
+        r.asks.counts |= new.counts;
+        r.asks.attributes |= new.attributes;
+        true
     }
     fn made_of(sheets: &[Rc<Stylesheet>], viewport: &Viewport) -> Rules {
         let mut r = Rules::default();
@@ -1256,6 +1338,10 @@ impl Stylist {
                 }
                 s.display = if s.display == Display::Contents { Display::Block } else { s.display.blockified() };
             }
+            if style.display != style.display.blockified() && doc.is_html(n, "legend") {
+                let s = Rc::make_mut(&mut style);
+                s.display = s.display.blockified();
+            }
             if bars && (style.is_scroll_container() || parent.is_none() || doc.is_html(n, "body")) {
                 let part = |p| {
                     self.compute(
@@ -1777,6 +1863,9 @@ impl Stylist {
             if matches!(pseudo, Some(Before | After | FirstLetter | FirstLine | Selection)) {
                 return NONE.with(Rc::clone);
             }
+            if self.boxes_only.get() && matches!(pseudo, Some(ScrollButton(_) | ScrollMarker | PseudoElement::Column | ColumnMarker(_))) {
+                return NONE.with(Rc::clone);
+            }
             return Rc::new(self.inherit(parent));
         } else if let (true, Some(Before | After | ScrollButton(_) | ScrollMarker | ColumnMarker(_))) = (anim.is_some() || self.boxes_only.get(), pseudo) {
             // Sheets like to reset all of them, although most have no box.
@@ -2171,6 +2260,9 @@ impl Stylist {
                 apply(s, &d.name, &[Token::Ident("unset".into())], ctx);
             }
         };
+        if ctx.is_root && ctx.viewport.is_dark_page() {
+            s.text_mut().dark = true;
+        }
         // The colour scheme decides what colours mean.
         // How deep it is in a formula decides the size of the font.
         for d in decls.iter().filter(|d| matches!(&*d.name, "color-scheme" | "math-depth")) {

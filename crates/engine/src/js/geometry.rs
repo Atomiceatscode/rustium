@@ -63,6 +63,10 @@ pub(crate) fn client_rect(core: &mut Core, n: NodeId) -> Option<Rect> {
 }
 
 /// The boxes of an element, or of a text node, in viewport coordinates.
+/// Whether a fragment is one of those in another one.
+fn within(outer: &Fragment, f: &Fragment) -> bool {
+    outer.children.iter().any(|c| std::ptr::eq(c, f) || within(c, f))
+}
 pub(crate) fn client_rects(core: &mut Core, n: NodeId) -> Vec<Rect> {
     fn visit(f: &Fragment, x: f32, y: f32, n: NodeId, core: &Core, out: &mut Vec<Rect>) {
         let (sx, sy) = f.node.and_then(|n| core.scroll.elements.get(&n).copied()).unwrap_or_default();
@@ -78,8 +82,23 @@ pub(crate) fn client_rects(core: &mut Core, n: NodeId) -> Vec<Rect> {
     core.update_for(n);
     let mut out = Vec::new();
     let (sx, sy) = core.scroll.page;
-    if let Some(l) = &core.layout {
-        visit(l, -sx, -sy, n, core, &mut out);
+    match core.pieces_of(n, false) {
+        // Boxes in others of the same element do not count.
+        Some(l) => {
+            let mut last: Option<&Fragment> = None;
+            for (f, x, y) in l {
+                let inside = last.is_some_and(|l| within(l, f));
+                if !inside && !matches!(f.kind, FragmentKind::Text(_)) {
+                    out.push(Rect::new(x, y, f.w, f.h));
+                    last = Some(f);
+                }
+            }
+        }
+        None => {
+            if let Some(l) = &core.layout {
+                visit(l, -sx, -sy, n, core, &mut out);
+            }
+        }
     }
     if out.len() < 2 {
         return client_rect(core, n).into_iter().collect();

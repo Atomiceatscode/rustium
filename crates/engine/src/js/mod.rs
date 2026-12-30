@@ -582,7 +582,11 @@ pub(crate) fn callback(vm: &mut Vm, f: Value, this: Value, args: &[Value]) -> Op
         Ok(v) => Some(v),
         Err(e) => {
             js(vm).thrown += 1;
-            report(vm, e);
+            // The window that the function is from hears of it.
+            match f.as_obj().map_or(vm.realm, |f| vm.realm_of_function(f)) {
+                home if home != vm.realm && frames::is_active_in(vm, home) => frames::within(vm, home, |vm| report(vm, e)),
+                _ => report(vm, e),
+            }
             None
         }
     };

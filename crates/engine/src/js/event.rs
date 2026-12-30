@@ -326,6 +326,10 @@ pub(super) fn construct(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
                     }
                     Value::Num(n)
                 }
+                F::Any if *name == "view" && !v.is_nullish() && v.as_obj().is_none() => {
+                    let what = call_context(vm);
+                    return Err(vm.type_error(format!("{what}: Failed to read the 'view' property from 'UIEventInit': Failed to convert value to 'Window'.")));
+                }
                 F::Text => Value::Str(vm.to_string(v)?),
                 F::Flag => Value::Bool(vm.truthy(v)),
                 F::Element if v.is_nullish() => Value::Null,
@@ -468,6 +472,10 @@ fn add_listener(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
         let p = member(vm, o, "passive")?;
         passive = (!p.is_undefined()).then(|| vm.truthy(p));
         signal = member(vm, o, "signal")?;
+        if !signal.is_undefined() && signal.as_obj().is_none() {
+            let what = call_context(vm);
+            return Err(vm.type_error(format!("{what}: Failed to read the 'signal' property from 'AddEventListenerOptions': Failed to convert value to 'AbortSignal'.")));
+        }
     } else {
         capture |= vm.truthy(o);
     }
@@ -647,10 +655,14 @@ pub(crate) fn fire(vm: &mut Vm, t: Target, e: ObjId) -> bool {
         core(vm).animations_heard(&name, &nodes);
     }
     let target = if hides { Value::Null } else { target_value(vm, last_target) };
-    d.target.set(target);
+    if !path.is_empty() {
+        d.target.set(target);
+    }
     let end = if d.bubbles.get() { path.last().copied() } else { last };
-    if let Some(r) = end.and_then(|s| s.related).filter(|_| d.related.get().is_some()) {
-        let (r, class) = (if hides { Value::Null } else { wrap(vm, r) }, host_object(vm, Value::Obj(e)).map_or(0, |h| h.class));
+    let related = end.and_then(|s| s.related).filter(|_| d.related.get().is_some());
+    if related.is_some() || hides {
+        let r = if let Some(r) = related.filter(|_| !hides) { wrap(vm, r) } else { Value::Null };
+        let class = host_object(vm, Value::Obj(e)).map_or(0, |h| h.class);
         if let Some(i) = field_index(class, "relatedTarget") {
             d.fields.borrow_mut()[i] = r;
         }
@@ -787,6 +799,7 @@ fn invoke(vm: &mut Vm, e: ObjId, d: &Rc<EventData>, kind: &Str, path: &[Step], i
             d.fields.borrow_mut()[i] = r;
         }
     }
+    let hidden = matches!(s.at, Target::Node(n) if { let doc = &core(vm).doc; doc.shadow(doc.root(n)).is_some() });
     for l in list {
         if l.removed.get() {
             continue;
@@ -801,16 +814,19 @@ fn invoke(vm: &mut Vm, e: ObjId, d: &Rc<EventData>, kind: &Str, path: &[Step], i
         }
         d.passive.set(l.passive);
         let f = if !l.handler { l.callback } else if let Some(Handler::Function(f)) = all.handlers.borrow().get(kind) { *f } else { Value::Null };
-        // `window.event` is that of the window where the listener is from.
+        // `window.event` is that of the window where the listener is from. It
+        // tells nothing of what happens in shadow trees.
         let home = f.as_obj().map_or(vm.realm, |f| vm.realm_of_function(f));
-        let before = swap_event(vm, home, Value::Obj(e));
+        let before = (!hidden).then(|| swap_event(vm, home, Value::Obj(e)));
         if l.handler {
             vitals::ran(vm, f, "event-listener", |vm| vitals::listener_name(vm, s.at, &kind.to_string()), |vm| run_handler(vm, s.at, &all, kind, this, e, d));
         } else {
             vitals::ran(vm, l.callback, "event-listener", |vm| vitals::listener_name(vm, s.at, &kind.to_string()), |vm| run_listener(vm, l.callback, this, e));
         }
         d.passive.set(false);
-        swap_event(vm, home, before);
+        if let Some(before) = before {
+            swap_event(vm, home, before);
+        }
         if d.stop_now.get() {
             break;
         }
@@ -1275,10 +1291,8 @@ pub(super) fn create_event(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         "hashchangeevent" => c::HASH_CHANGE_EVENT,
         "beforeunloadevent" => c::BEFORE_UNLOAD_EVENT,
         "storageevent" => c::STORAGE_EVENT,
-        "dragevent" => c::DRAG_EVENT,
-        "touchevent" => c::TOUCH_EVENT,
         // Those that scripts of ours make.
-        "textevent" | "devicemotionevent" | "deviceorientationevent" => {
+        "dragevent" | "textevent" | "devicemotionevent" | "deviceorientationevent" => {
             let name = vm.new_str(name);
             vm.keep(name);
             let e = hosted(vm, "legacyEvent", &[name])?;

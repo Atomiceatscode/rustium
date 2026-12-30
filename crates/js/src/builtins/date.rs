@@ -25,7 +25,10 @@ thread_local! {
 pub fn local_zone() -> Tz {
     LOCAL.with(|l| {
         *l.borrow_mut().get_or_insert_with(|| {
-            iana_time_zone::get_timezone().ok().and_then(|s| s.parse().ok()).unwrap_or(Tz::UTC)
+            // Windows is asked once: what it answers with ends with the thread
+            // that was first to ask, and is not to be used after that.
+            static ZONE: std::sync::OnceLock<Tz> = std::sync::OnceLock::new();
+            *ZONE.get_or_init(|| iana_time_zone::get_timezone().ok().and_then(|s| s.parse().ok()).unwrap_or(Tz::UTC))
         })
     })
 }

@@ -95,7 +95,11 @@ GPUPipelineLayout GPUQuerySet GPUQueue GPURenderBundle GPURenderBundleEncoder GP
 GPUSupportedLimits GPUTexture GPUTextureUsage GPUTextureView GPUUncapturedErrorEvent GPUValidationError WGSLLanguageFeatures
 RTCDataChannel RTCEncodedAudioFrame RTCEncodedVideoFrame RTCRtpScriptTransformer RTCTransformEvent KeyFrameRequestEvent
 WebTransport WebTransportBidirectionalStream WebTransportDatagramDuplexStream WebTransportDatagramsWritable WebTransportError WebTransportReceiveStream WebTransportSendGroup WebTransportSendStream
-ImageDecoder ImageTrack ImageTrackList VideoColorSpace VideoDecoder VideoEncoder VideoFrame`.split(/\s+/);
+ImageDecoder ImageTrack ImageTrackList VideoColorSpace VideoDecoder VideoEncoder VideoFrame
+CropTarget RestrictionTarget FileSystemDirectoryHandle FileSystemFileHandle FileSystemHandle FileSystemObserver FileSystemSyncAccessHandle FileSystemWritableFileStream HID HIDConnectionEvent
+HIDDevice HIDInputReportEvent IdleDetector MediaCapabilities NavigationPreloadManager PeriodicSyncManager ServiceWorkerRegistration StorageBucket StorageBucketManager
+WebGL2RenderingContext WebGLActiveInfo WebGLBuffer WebGLContextEvent WebGLFramebuffer WebGLObject WebGLProgram WebGLQuery WebGLRenderbuffer WebGLRenderingContext WebGLSampler WebGLShader
+WebGLShaderPrecisionFormat WebGLSync WebGLTexture WebGLTransformFeedback WebGLUniformLocation WebGLVertexArrayObject`.split(/\s+/);
 
 register('workerScope', (which, module, name) => {
   const shared = which === 1, serves = which === 2;

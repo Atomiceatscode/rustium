@@ -248,7 +248,12 @@ fn main() -> ExitCode {
     if !options.open {
         if options.headless {
             match shut_in::headless(&options) {
-                Ok(code) => return ExitCode::from(code.min(255) as u8),
+                Ok(code) => {
+                    if code > 255 {
+                        eprintln!("[error] the page's process ended with {code:#x}");
+                    }
+                    return ExitCode::from(code.min(255) as u8);
+                }
                 Err(e) => eprintln!("rustium: pages run without a sandbox: {e}"),
             }
         } else {

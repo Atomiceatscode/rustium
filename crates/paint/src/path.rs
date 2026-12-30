@@ -10,7 +10,7 @@ use rustium_css::tokenizer::Token;
 use rustium_css::values::{Cursor, Units};
 use rustium_css::{Lp, StyleTree};
 use rustium_dom::{Document, NodeId};
-use rustium_layout::{Fragment, FragmentKind};
+use rustium_layout::{marks, Fragment, FragmentKind};
 use std::rc::Rc;
 
 type Point = (f32, f32);
@@ -32,6 +32,9 @@ pub fn place_on_paths(page: &mut Fragment, from: (&Document, &StyleTree)) {
             let m = motion(&f.style, &own, around.as_ref().map(at).as_ref(), from);
             Rc::make_mut(&mut f.style).motion = m;
         }
+        if !f.children.has(marks::PATH) {
+            return;
+        }
         // Boxes without an element do not contain others.
         let holds = f.node.is_some() && !matches!(f.kind, FragmentKind::Inline { .. });
         let mut kids = std::mem::take(&mut f.children);
@@ -42,7 +45,10 @@ pub fn place_on_paths(page: &mut Fragment, from: (&Document, &StyleTree)) {
         kids.iter_mut().for_each(|c| visit(c, here, from));
         f.children = kids;
     }
-    visit(page, None, from);
+    // Copies of what layouts share are only made if it takes them.
+    if page.has(marks::PATH) {
+        visit(page, None, from);
+    }
 }
 
 fn point(v: Option<&Rc<[Token]>>) -> Option<(Lp, Lp)> {

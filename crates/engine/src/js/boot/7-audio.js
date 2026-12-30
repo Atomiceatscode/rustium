@@ -208,7 +208,7 @@ const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promis
   Date, Number, String, Array, Math, RegExp, AbortSignal, AbortController, JSON, WeakSet, RangeError, SyntaxError, DOMException, Symbol, Uint8Array, BigInt, queueMicrotask, pairs, single, constants, navigator, clipboard: CLIPBOARD, newId, clone,
   isElement: (o, name) => o instanceof cls(name), baseURL: () => N.isPage() ? global.document.baseURI : pageParts()[0], atob, btoa, get DOMParser() { return cls('DOMParser'); }, isMedia: N.isPage() && isMedia,
   abortSignal, signalState, setSignal, sequence, usv, URL, origin, pageParts, isPage: N.isPage(), consent, askFor, permissionsSeen,
-  canvasOf, contextOf, isTaken: (c) => taken.has(c) || goneCanvases.has(c), offscreen, OffscreenCanvas, ImageData, imageBytes: plainBytes, ImageBitmap: global.ImageBitmap,
+  canvasOf, contextOf, isTaken: (c) => taken.has(c) || goneCanvases.has(c), offscreen, OffscreenCanvas, ImageData, isA, imageBytes: plainBytes, ImageBitmap: global.ImageBitmap,
   // Everything after the parts before `makers.js` needs is here.
   agents, nearby, MediaStream, MessagePort, natives: T, TextDecoder, callable, cls, has, isFinite, mail, media, newNames, register, viewName, makers: () => lazily(10), classes: (n) => ({ EventTarget, Event, DOMException, PerformanceEntry })[n] ?? (n === 'Screen' ? Screen : global[n]), DataView, ArrayBuffer, Float32Array, Float64Array, parseInt, Intl: global.Intl, isA, HREF, ORIGIN, PROTOCOL, HOSTNAME,
   ReadableStream: global.ReadableStream, streams, socketAddress, Request: global.Request, requestState, bodies, headerList, errand, newHeaders, Headers: global.Headers, load, QuotaExceededError: global.QuotaExceededError, uuid, screenStates, DOMRect: global.DOMRect, DOMPointReadOnly: global.DOMPointReadOnly, Element: global.Element,
@@ -296,7 +296,7 @@ if (N.isPage()) {
   } });
   register('padsWanted', () => { if (N.allows('gamepad')) devicePart().watchPads(); });
   extend(global, { get speechSynthesis() { windowOnly(this ?? global); return devicePart().speechSynthesis; } });
-  register('legacyEvent', (name) => devicePart().legacyEvent(name));
+  register('legacyEvent', (name) => name === 'dragevent' ? new global.DragEvent('') : devicePart().legacyEvent(name));
   replaceable('external', () => devicePart().external);
   fill(global.Document, { get featurePolicy() { return devicePart().policy(this); } });
   fill(cls('HTMLIFrameElement'), { get featurePolicy() { if (!isElementOf(this, 'iframe')) throw new TypeError('Illegal invocation'); return devicePart().policy(this); } });

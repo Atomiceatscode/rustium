@@ -207,7 +207,7 @@ let imageBytes;
 class ImageData {
   #d; #w; #h; #s = 'srgb'; #f = false;
   // The pixels, width, height, colour space, and whether they are numbers of half precision.
-  static { imageBytes = (i) => [i.#d, i.#w, i.#h, i.#s, i.#f]; }
+  static { imageBytes = HOME.imageBytes = (i) => #d in i ? [i.#d, i.#w, i.#h, i.#s, i.#f] : homeOf(i).imageBytes(i); }
   constructor(a, b, c = undefined, o = undefined) {
     if (arguments.length < 2) throw new TypeError(`Failed to construct 'ImageData': 2 arguments required, but only ${arguments.length} present.`);
     const bad = (m) => { throw error('IndexSizeError', `Failed to construct 'ImageData': ${m}`); };
@@ -271,7 +271,7 @@ const contextMembers = {
   },
   createImageData(w, h = undefined, o = undefined) {
     need(arguments, 1, 'createImageData', 'CanvasRenderingContext2D');
-    if (w instanceof ImageData) return new ImageData(w.width, w.height, { colorSpace: w.colorSpace, pixelFormat: w.pixelFormat });
+    if (isA(w, 'ImageData')) return new ImageData(w.width, w.height, { colorSpace: w.colorSpace, pixelFormat: w.pixelFormat });
     if (arguments.length < 2) throw new TypeError("Failed to execute 'createImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.");
     w = Math.abs(whole(w)); h = Math.abs(whole(h));
     if (!w || !h) throw error('IndexSizeError', `Failed to execute 'createImageData' on 'CanvasRenderingContext2D': The source ${w ? 'height' : 'width'} is zero or not a number.`);
@@ -289,7 +289,7 @@ const contextMembers = {
   },
   putImageData(data, x, y, dx = 0, dy = 0, dw = undefined, dh = undefined) {
     need(arguments, 3, 'putImageData', 'CanvasRenderingContext2D');
-    if (!(data instanceof ImageData)) throw new TypeError("Failed to execute 'putImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.");
+    if (!isA(data, 'ImageData')) throw new TypeError("Failed to execute 'putImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.");
     const [b, w, h, space, half] = imageBytes(data);
     x = whole(x); y = whole(y); dx = whole(dx); dy = whole(dy); dw = whole(dw ?? w); dh = whole(dh ?? h);
     if (dw < 0) { dx += dw; dw = -dw; }
@@ -440,7 +440,7 @@ class OffscreenCanvas extends EventTarget {
   #resize() { if (this.#c) N.canvasResize(this.#c, this.#w, this.#h); }
   get width() { return goneCanvases.has(this) ? 0 : this.#w; } set width(v) { this.#w = sizeOf(v, 'width'); this.#resize(); }
   get height() { return goneCanvases.has(this) ? 0 : this.#h; } set height(v) { this.#h = sizeOf(v, 'height'); this.#resize(); }
-  static surface(o) { return o.#c ??= N.context2d(null, false, o.#w, o.#h); }
+  static surface(o) { if (!(#c in o)) return homeOf(o).offscreen(o); return o.#c ??= N.context2d(null, false, o.#w, o.#h); }
   getContext(kind, options = null) {
     need(arguments, 1, 'getContext', 'OffscreenCanvas');
     kind = `${kind}`;
@@ -455,7 +455,7 @@ class OffscreenCanvas extends EventTarget {
     if (!contextOf.has(this)) throw error('InvalidStateError', "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': Cannot transfer an ImageBitmap from an OffscreenCanvas with no context");
     const c = offscreen(this); if (this.width * this.height > 2 ** 27) throw error('InvalidStateError', "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': The canvas is too large."); const b = N.newImageBitmap(c, 0, 0, 0, 0, 0, 0, false, false); if (!N.canvasShown(c, true)) N.canvasWipe(c); return b; }
 }
-const offscreen = OffscreenCanvas.surface;
+const offscreen = HOME.offscreen = OffscreenCanvas.surface;
 delete OffscreenCanvas.surface;
 N.handlers(OffscreenCanvas.prototype, ['contextlost', 'contextrestored']);
 exposeStrict('OffscreenCanvas', OffscreenCanvas);
@@ -469,7 +469,7 @@ const frames = {};
   // Offscreen canvases can be drawn like others.
   for (const c of ['CanvasRenderingContext2D', 'OffscreenCanvasRenderingContext2D']) for (const n of ['drawImage', 'createPattern']) {
     const p = global[c].prototype, f = p[n];
-    const o = { [n](image, ...a) { if (goneCanvases.has(image)) throw error('InvalidStateError', `Failed to execute '${n}' on '${c}': The image source is detached.`); return Reflect.apply(f, this, [image instanceof OffscreenCanvas ? offscreen(image) : frames.is?.(image) ? frames.bitmap(image, this.canvas) : image, ...a]); } };
+    const o = { [n](image, ...a) { if (goneCanvases.has(image)) throw error('InvalidStateError', `Failed to execute '${n}' on '${c}': The image source is detached.`); return Reflect.apply(f, this, [isA(image, 'OffscreenCanvas') ? offscreen(image) : frames.is?.(image) ? frames.bitmap(image, this.canvas) : image, ...a]); } };
     Object.defineProperty(o[n], 'length', { value: f.length, configurable: true });
     Object.defineProperty(p, n, { value: o[n], writable: true, enumerable: true, configurable: true });
   }
@@ -485,14 +485,14 @@ extend(global, {
     if (h < 0) { y += h; h = -h; }
     const is = (n) => typeof global[n] === 'function' && image instanceof global[n];
     if (is('CanvasRenderingContext2D') || is('OffscreenCanvasRenderingContext2D')) throw new TypeError("Failed to execute 'createImageBitmap' on 'Window': The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or ImageData or OffscreenCanvas or SVGImageElement or VideoFrame)'.");
-    if ((image instanceof OffscreenCanvas || is('HTMLCanvasElement')) && image.width * image.height > 1 << 28) throw error('InvalidStateError', 'The canvas is too large.');
+    if ((isA(image, 'OffscreenCanvas') || is('HTMLCanvasElement')) && image.width * image.height > 1 << 28) throw error('InvalidStateError', 'The canvas is too large.');
     const later = (f) => new Promise((r) => setTimeout(() => r(f)));
-    if (image instanceof Blob) {
+    if (isA(image, 'Blob')) {
       await later();
       image = N.decodeImage(blobBytes(image), image.type);
       if (!image) throw error('InvalidStateError', 'The source image could not be decoded.');
-    } else if (image instanceof ImageData) image = N.bitmapFromData(...imageBytes(image));
-    else if (image instanceof OffscreenCanvas) image = offscreen(image);
+    } else if (isA(image, 'ImageData')) image = N.bitmapFromData(...imageBytes(image));
+    else if (isA(image, 'OffscreenCanvas')) image = offscreen(image);
     else if (frames.is?.(image)) image = frames.bitmap(image);
     return later(N.newImageBitmap(image, x, y, w, h, o.resizeWidth ?? 0, o.resizeHeight ?? 0, o.imageOrientation === 'flipY', o.premultiplyAlpha === 'none', (o.imageOrientation === 'none' ? 1 : 0) | (o.resizeQuality === 'pixelated' ? 2 : 0)));
   },

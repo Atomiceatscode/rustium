@@ -83,6 +83,10 @@ pub(crate) fn style_name(n: &str) -> Option<Rc<str>> {
     let lower = n.to_ascii_lowercase();
     Some(if known(&lower).is_some() { lower.into() } else { n.into() })
 }
+/// Whether browsers bring a style of this name.
+pub(crate) fn is_known(lower: &str) -> bool {
+    known(lower).is_some()
+}
 /// A name that rules may define.
 pub fn rule_name(prelude: &[Token]) -> Option<Rc<str>> {
     let [Token::Ident(n)] = trim(prelude) else { return None };

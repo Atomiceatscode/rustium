@@ -313,7 +313,7 @@ class MutationObserver {
   }
   static { register('deliverMutations', (id) => { const o = mutationObservers.get(id); if (o) { const r = o.takeRecords(); if (r.length) call(o.#f, o, r, o); } }); }
   observe(target, options = {}) {
-    if (!(target instanceof Node)) throw new TypeError("Failed to execute 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'.");
+    if (!isA(target, 'Node')) throw new TypeError("Failed to execute 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'.");
     let { childList = false, attributes, characterData, subtree = false, attributeOldValue, characterDataOldValue, attributeFilter } = options ?? {};
     if (attributes === undefined) attributes = attributeOldValue !== undefined || attributeFilter !== undefined;
     if (characterData === undefined) characterData = characterDataOldValue !== undefined;
@@ -440,7 +440,7 @@ class ResizeObserver {
     this.#f = callback;
   }
   observe(target, options = {}) {
-    if (!(target instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
+    if (!isA(target, 'Element')) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
     const box = options?.box === undefined ? 'content-box' : `${options.box}`;
     if (!['border-box', 'content-box', 'device-pixel-content-box'].includes(box)) {
       throw new TypeError(`Failed to execute 'observe' on 'ResizeObserver': Failed to read the 'box' property from 'ResizeObserverOptions': The provided value '${box}' is not a valid enum value of type ResizeObserverBoxOptions.`);
@@ -451,7 +451,7 @@ class ResizeObserver {
     watchLayout(this);
   }
   unobserve(target) {
-    if (!(target instanceof Element)) throw new TypeError("Failed to execute 'unobserve' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
+    if (!isA(target, 'Element')) throw new TypeError("Failed to execute 'unobserve' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
     this.#targets.delete(target); if (!this.#targets.size) layoutWatchers.delete(this);
   }
   disconnect() { this.#targets.clear(); layoutWatchers.delete(this); }
@@ -715,7 +715,10 @@ function insertInto(rules, text, index, sheet, parent, who = 'insertRule', of = 
     // `@import` goes before `@namespace`, and both before the others.
     const rank = (x) => x instanceof CSSImportRule ? 0 : x instanceof CSSNamespaceRule ? 1 : x instanceof CSSLayerStatementRule ? -1 : 2, own = rank(r);
     if (own === 0 && sheetState(sheet).constructed) throw error('SyntaxError', `${what}Can't insert @import rules into a constructed stylesheet.`);
-    if (own >= 0 && (rules.slice(0, index).some((x) => rank(x) > own) || rules.slice(index).some((x) => rank(x) >= 0 && rank(x) < own))) {
+    // Behind the first ordinary rule there are only more of them.
+    let early = false;
+    if (own === 2) for (let i = index; i < rules.length; i++) { const k = rank(rules[i]); if (k === 2) break; if (k >= 0) { early = true; break; } }
+    if (early || own >= 0 && own < 2 && (rules.slice(0, index).some((x) => rank(x) > own) || rules.slice(index).some((x) => rank(x) >= 0 && rank(x) < own))) {
       if (own === 1) nameSpaces(sheet, rules);
       throw error('HierarchyRequestError', `${what}Failed to insert the rule.`);
     }
@@ -725,6 +728,16 @@ function insertInto(rules, text, index, sheet, parent, who = 'insertRule', of = 
   rules.splice(index, 0, r);
   return r;
 }
+/** How many of the first rules of a sheet are imports, which only layers and namespaces stand between. */
+const importsBefore = (rules, index) => {
+  let n = 0;
+  for (let i = 0; i < index; i++) {
+    const x = rules[i];
+    if (x instanceof CSSImportRule) n++;
+    else if (!(x instanceof CSSNamespaceRule || x instanceof CSSLayerStatementRule)) break;
+  }
+  return n;
+};
 const checkIndex = (i, l, who = 'deleteRule', of = 'CSSStyleSheet') => { if (i >= l.length) throw error('IndexSizeError', `Failed to execute '${who}' on '${of}': The index provided (${i}) is larger than the maximum index (${l.length - 1}).`); };
 const indent = (s) => `  ${s}`;
 const shownRules = (r) => [...r.cssRules].filter((x) => !(x instanceof CSSNestedDeclarations) || x.style.length);
@@ -1245,7 +1258,8 @@ class CSSStyleSheet extends StyleSheet {
     sheets.set(this.#s.slot, this);
   }
   #rules() {
-    const info = sheetInfo(this);
+    if (this.#s.rules) return this.#s.rules;
+    const info = N.sheetInfo(this.#s.slot, true);
     if (!this.#s.constructed && !info[6]) throw error('SecurityError', "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules");
     return this.#s.rules ??= makeRules(info[0], this, null, [...info[5]]);
   }
@@ -1266,7 +1280,7 @@ class CSSStyleSheet extends StyleSheet {
     const rules = this.#rules();
     this.#split();
     const r = insertInto(rules, rule, index, this, null, who);
-    const at = rules.slice(0, index).filter((x) => !(x instanceof CSSImportRule)).length;
+    const at = index - importsBefore(rules, index);
     if (!(r instanceof CSSImportRule)) N.spliceSheet(this.#s.slot, at, 0, [`${rule}`]);
     return index;
   }
@@ -1279,7 +1293,7 @@ class CSSStyleSheet extends StyleSheet {
       nameSpaces(this, rules.filter((_, i) => i !== index));
     }
     this.#split();
-    const at = rules.slice(0, index).filter((x) => !(x instanceof CSSImportRule)).length;
+    const at = index - importsBefore(rules, index);
     const [r] = rules.splice(index, 1);
     if (r instanceof CSSImportRule) { const c = childOf(r); if (c !== undefined) N.dropImport(this.#s.slot, c); } else N.spliceSheet(this.#s.slot, at, 1, []);
     detach(r);
@@ -1563,7 +1577,7 @@ class SnapEvent extends Event {
     need(arguments, 1, 'constructor', 'SnapEvent'); super(type, d);
     const node = (name) => {
       const n = d?.[name] ?? null;
-      if (n !== null && !(n instanceof Node)) throw new TypeError(`Failed to construct 'SnapEvent': Failed to read the '${name}' property from 'SnapEventInit': Failed to convert value to 'Node'.`);
+      if (n !== null && !isA(n, 'Node')) throw new TypeError(`Failed to construct 'SnapEvent': Failed to read the '${name}' property from 'SnapEventInit': Failed to convert value to 'Node'.`);
       return n;
     };
     this.#block = node('snapTargetBlock'); this.#inline = node('snapTargetInline');
@@ -2165,7 +2179,7 @@ class DOMParser {
   }
 }
 expose('DOMParser', DOMParser);
-class XMLSerializer { serializeToString(n) { if (!(n instanceof Node)) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'."); return n instanceof Attr ? '' : N.serializeXML(n); } }
+class XMLSerializer { serializeToString(n) { if (!isA(n, 'Node')) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'."); return n instanceof Attr ? '' : N.serializeXML(n); } }
 exposeStrict('XMLSerializer', XMLSerializer);
 register('parseJSON', (s) => JSON.parse(s));
 register('keepText', (s) => s);

@@ -555,7 +555,7 @@ impl Layouter<'_> {
         let mut pending = std::mem::take(&mut strip.pending);
         let whole = Strip {
             style: s.clone(),
-            kids: strip.children,
+            kids: strip.children.take(),
             lines: strip.lines,
             cuts,
             spans,

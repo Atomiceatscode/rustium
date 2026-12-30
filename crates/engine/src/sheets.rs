@@ -1,5 +1,6 @@
 //! Author style sheets: where they come from and in which order they apply.
 
+use rustium_dom::NodeData;
 use crate::core::{Core, Cors, Dirty};
 use crate::fetcher::Kind;
 use crate::policy::Inline;
@@ -137,8 +138,11 @@ impl Core {
         }
         let depth = self.slots[slot].depth + 1;
         self.slots[slot].imports.clear();
-        for i in &sheet.imports {
-            self.begin_import(slot, i, base, depth);
+        // Documents that nobody sees load nothing.
+        if self.slots[slot].owner.is_none_or(|n| self.in_page(n)) {
+            for i in &sheet.imports {
+                self.begin_import(slot, i, base, depth);
+            }
         }
         let s = &mut self.slots[slot];
         (s.source, s.base, s.loaded) = (css.into(), base.clone(), true);
@@ -287,6 +291,9 @@ impl Core {
     }
     /// The same for all sheets of a tree.
     pub(crate) fn tree_changed(&mut self, root: NodeId) {
+        if root != self.doc.page && matches!(self.doc.node(root).data, NodeData::Document) {
+            return;
+        }
         if self.doc.shadow(root).is_none() && root != self.doc.page || self.stylist.is_none() {
             self.dirty = Dirty::Sheets;
         } else if self.resheeted.insert(root) {
@@ -383,6 +390,31 @@ impl Core {
         if let Some(s) = had.filter(|s| self.sheet_of.get(&n) != Some(s)) {
             self.orphan(s, n);
         }
+    }
+    /// The sheet of an element. In documents that nobody sees, `<style>` gets
+    /// one when somebody asks.
+    pub(crate) fn sheet_for(&mut self, n: NodeId) -> Option<usize> {
+        if self.in_page(n) {
+            return self.sheet_of.get(&n).copied();
+        }
+        let root = self.doc.composed_root(n);
+        let is_css = |t: &str| t.is_empty() || t.eq_ignore_ascii_case("text/css");
+        if !matches!(self.doc.node(root).data, NodeData::Document) || !self.doc.is_html(n, "style") || !self.doc.attr(n, "type").is_none_or(is_css) {
+            if let Some(s) = self.sheet_of.remove(&n).filter(|_| !matches!(self.doc.node(root).data, NodeData::Document)) {
+                self.slots[s].owner = None;
+            }
+            return None;
+        }
+        if let Some(&s) = self.sheet_of.get(&n) {
+            return Some(s);
+        }
+        let (css, media) = (self.doc.text_content(n), self.doc.attr(n, "media").unwrap_or("").to_string());
+        let slot = self.add_slot(&media, None, 0);
+        self.slots[slot].owner = Some(n);
+        self.sheet_of.insert(n, slot);
+        let base = self.base.clone();
+        self.fill_slot(slot, &css, &base);
+        Some(slot)
     }
     fn find_sheet(&mut self, n: NodeId, had: Option<usize>) {
         if !self.in_page(n) {

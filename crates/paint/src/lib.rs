@@ -442,6 +442,8 @@ struct Painter<'a> {
     astray: HashMap<NodeId, Vec<Layer<'a>>>,
     /// The stacking context whose layers are looked for.
     within: Option<NodeId>,
+    /// Looks for what is at a point everywhere.
+    whole: bool,
 }
 
 /// The nested areas of a box that backgrounds refer to.
@@ -681,8 +683,15 @@ pub fn capture_page(scene: &Scene, (w, h): (f32, f32), solid: bool, fonts: &mut 
 pub fn hit_test(scene: &Scene, x: f32, y: f32, fonts: &mut FontContext, res: &mut Resources) -> Hit {
     let huge = Bounds { x0: -1_000_000, y0: -1_000_000, x1: 1_000_000, y1: 1_000_000 };
     let target = Target::Probe(x * scene.scale, y * scene.scale, Hit::default());
-    let mut p = Painter::new(scene, target, fonts, res, huge);
+    let mut p = Painter::new(scene, target, &mut *fonts, &mut *res, huge);
     p.run();
+    // Some boxes are found through others, which might have been left out.
+    if !p.astray.is_empty() {
+        let target = Target::Probe(x * scene.scale, y * scene.scale, Hit::default());
+        p = Painter::new(scene, target, fonts, res, huge);
+        p.whole = true;
+        p.run();
+    }
     match p.target {
         Target::Probe(_, _, h) => h,
         Target::Canvas(_) => unreachable!(),
@@ -710,7 +719,7 @@ fn paint_foreign(
     let root_context = cx.clone();
     let blends = effects::blends_within(f, scene);
     let mut p =
-        Painter { scene, target, fonts, res, root_context, stencil: false, blends, backdrops: false, root_waits: false, astray: HashMap::default(), within: None };
+        Painter { scene, target, fonts, res, root_context, stencil: false, blends, backdrops: false, root_waits: false, astray: HashMap::default(), within: None, whole: false };
     p.paint_unit(f, f.x, f.y, &cx, true);
     match p.target {
         Target::Probe(_, _, h) => h.all,
@@ -1140,9 +1149,10 @@ impl<'a> Painter<'a> {
         bounds: Bounds,
     ) -> Self {
         let root = Context { m: Matrix::scale(scene.scale, scene.scale), clip: Clip::new(bounds), lens: None, plane: None };
-        let blends = effects::blends_anywhere(scene.page, scene);
-        let backdrops = effects::any(scene.page, &|s| !s.backdrop_filters().is_empty());
-        Painter { scene, target, fonts, res, root_context: root, stencil: false, blends, backdrops, root_waits: false, astray: HashMap::default(), within: None }
+        let draws = matches!(target, Target::Canvas(_));
+        let blends = draws && effects::blends_anywhere(scene.page, scene);
+        let backdrops = draws && effects::any(scene.page, &|s| !s.backdrop_filters().is_empty());
+        Painter { scene, target, fonts, res, root_context: root, stencil: false, blends, backdrops, root_waits: false, astray: HashMap::default(), within: None, whole: false }
     }
 
 
@@ -1217,6 +1227,16 @@ impl<'a> Painter<'a> {
                 hit.boxes.extend(hit.node.map(|n| (n, f.of.filter(|_| node.is_none()).map(|o| o.1))));
             }
         }
+    }
+    /// Whether a point that is looked for is in no part of a box.
+    fn misses(&self, f: &Fragment, x: f32, y: f32, cx: &Context) -> bool {
+        let Target::Probe(px, py, _) = self.target else { return false };
+        if self.whole || cx.lens.is_some() || cx.plane.is_some() {
+            return false;
+        }
+        let Some([x0, y0, x1, y1]) = f.reach() else { return false };
+        let r = Rect { x0: x + x0 - 1.0, y0: y + y0 - 1.0, x1: x + x1 + 1.0, y1: y + y1 + 1.0 }.map(&cx.m);
+        !(r.x0 <= px && px <= r.x1 && r.y0 <= py && py <= r.y1)
     }
     /// Records a hit if the probed point is inside.
     fn probe(&mut self, node: Option<NodeId>, s: &ComputedStyle, r: &Rect, cx: &Context) -> bool {
@@ -1658,6 +1678,9 @@ impl<'a> Painter<'a> {
                 continue;
             }
             let (mut fx, mut fy) = (x + f.x, y + f.y);
+            if self.misses(f, fx, fy, cx) {
+                continue;
+            }
             let mut own = cx;
             let root = self.root_context.clone();
             let s = &f.style;
@@ -1715,6 +1738,9 @@ impl<'a> Painter<'a> {
                 continue;
             }
             let (fx, fy) = (x + f.x, y + f.y);
+            if self.misses(f, fx, fy, cx) {
+                continue;
+            }
             self.paint_box(f, fx, fy, cx);
             if !f.children.is_empty() {
                 let (inner, ix, iy) = self.inner_context(f, fx, fy, cx);
@@ -1729,6 +1755,9 @@ impl<'a> Painter<'a> {
                 continue;
             }
             let (fx, fy) = (x + f.x, y + f.y);
+            if self.misses(f, fx, fy, cx) {
+                continue;
+            }
             if f.style.is_floating() {
                 self.paint_unit(f, fx, fy, cx, false);
             } else if !is_inline_level(f) && !f.children.is_empty() {
@@ -1744,6 +1773,9 @@ impl<'a> Painter<'a> {
                 continue;
             }
             let (fx, fy) = (x + f.x, y + f.y);
+            if self.misses(f, fx, fy, cx) {
+                continue;
+            }
             if let FragmentKind::Text(t) = &f.kind {
                 self.paint_text(f, t, fx, fy, cx);
                 continue;
@@ -2179,6 +2211,7 @@ impl<'a> Painter<'a> {
     {
         Painter {
             astray: self.astray.clone(),
+            whole: self.whole,
             within: None,
             scene: self.scene,
             target: Target::Canvas(canvas),

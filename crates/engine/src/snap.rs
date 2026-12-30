@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use rustium_css::style::{ComputedStyle, Position};
 use rustium_dom::NodeId;
-use rustium_layout::{Fragment, FragmentKind};
+use rustium_layout::{marks, Fragment, FragmentKind};
 
 use crate::core::{Core, Task};
 use crate::glide::Pace;
@@ -285,7 +285,9 @@ impl Core {
                     out.push((n, f));
                 }
             }
-            f.children.iter().for_each(|c| visit(c, out, first));
+            if f.children.has(marks::SCROLLS | marks::INITIAL) {
+                f.children.iter().for_each(|c| visit(c, out, first));
+            }
         }
         let mut out: HashMap<At, Snap> = HashMap::default();
         let Some(l) = &self.layout else { return HashMap::default() };
@@ -313,6 +315,9 @@ impl Core {
             }
             (if pair { [true; 2] } else { on }, near, upright, pair)
         };
+        if found.is_empty() && out.is_empty() && begins.is_empty() && root.and_then(|r| self.styles.get(r)).is_none_or(|s| kind(s).0 == [false; 2]) {
+            return HashMap::default();
+        }
         let rects = self.rects();
         let styles = self.zoomed.as_ref().unwrap_or(&self.styles);
         if let Some(s) = root.and_then(|r| self.styles.get(r)).filter(|s| kind(s).0 != [false; 2] || begins.contains_key(&None)) {
@@ -338,7 +343,8 @@ impl Core {
         if out.is_empty() {
             return HashMap::default();
         }
-        for n in self.doc.flat_descendants(self.doc.page) {
+        let some = styles.elements().filter(|(n, s)| s.raw("scroll-snap-align").is_some() || begins.values().any(|b| b == n)).map(|e| e.0);
+        for n in self.doc.sorted(self.doc.page, some) {
             let Some(s) = styles.get(n) else { continue };
             let align = s.raw("scroll-snap-align");
             let begins = begins.iter().find(|b| *b.1 == n).is_some();

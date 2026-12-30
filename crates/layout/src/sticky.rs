@@ -27,6 +27,21 @@ struct Around {
     block: [f32; 4],
 }
 
+/// Whether some sticky box is not in its own place.
+pub(crate) fn is_stuck(f: &Fragment) -> bool {
+    f.has(marks::STUCK)
+}
+/// Moves all sticky boxes to their own places.
+pub(crate) fn put_back(f: &mut Fragment) {
+    (f.x, f.y) = (f.x - f.stuck.0, f.y - f.stuck.1);
+    f.stuck = (0.0, 0.0);
+    for l in [&mut f.children, &mut f.foreign] {
+        if l.has(marks::STUCK) {
+            l.iter_mut().for_each(put_back);
+        }
+    }
+}
+
 /// Moves all sticky boxes to where they are with this scrolling. Returns
 /// whether there are any. `into` turns the page into the frame that this is
 /// laid out in, and `view` is the size of the viewport there.
@@ -69,6 +84,9 @@ fn walk(f: &mut Fragment, at: (f32, f32), around: Around, scrolls: &Scrolls, rtl
         f.stuck = (shift(f, 0, at.0 + f.x, &around, rtl), shift(f, 1, at.1 + f.y, &around, false));
         f.x += f.stuck.0;
         f.y += f.stuck.1;
+    }
+    if !f.children.has(marks::STICKY) {
+        return;
     }
     let at = (at.0 + f.x, at.1 + f.y);
     let inner = inside(f, at, around, scrolls);
@@ -191,7 +209,7 @@ fn reach(f: &Fragment, (x, y): (f32, f32), all: &mut [f32; 4]) {
 }
 
 fn has_sticky(f: &Fragment) -> bool {
-    f.style.position == Position::Sticky || f.children.iter().any(has_sticky)
+    f.has(marks::STICKY)
 }
 
 /// How far a box has to move along an axis, given where it is.

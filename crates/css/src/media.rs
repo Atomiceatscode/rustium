@@ -22,6 +22,8 @@ pub struct Viewport {
     pub no_script: bool,
     /// What units take from the root element.
     pub root: RootLook,
+    /// The colour schemes that the page says it is made for: light and dark.
+    pub schemes: (bool, bool),
     /// Lines run from top to bottom, for `vi` and `vb`.
     pub vertical: bool,
 }
@@ -36,6 +38,10 @@ pub struct RootLook {
 }
 
 impl Viewport {
+    /// Whether the page is dark where styles don't say.
+    pub fn is_dark_page(&self) -> bool {
+        self.schemes.1 && (self.dark || !self.schemes.0)
+    }
     pub fn device(&self) -> (f32, f32) {
         if self.screen.0 > 0.0 { self.screen } else { (self.width, self.height) }
     }
@@ -43,7 +49,7 @@ impl Viewport {
 
 impl Default for Viewport {
     fn default() -> Self {
-        Self { width: 1280.0, height: 720.0, scale: 1.0, dark: false, container: (None, None), screen: (0.0, 0.0), floats: false, no_script: false, root: RootLook::default(), vertical: false }
+        Self { width: 1280.0, height: 720.0, scale: 1.0, dark: false, container: (None, None), screen: (0.0, 0.0), floats: false, no_script: false, schemes: (false, false), root: RootLook::default(), vertical: false }
     }
 }
 

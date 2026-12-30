@@ -819,7 +819,9 @@ pub(crate) fn click_with(vm: &mut Vm, n: NodeId, e: ObjId) -> bool {
         core(vm).mark(Dirty::Style);
         return false;
     }
-    if !before.is_empty() {
+    // One that a script has made something else meanwhile does what that does.
+    let still = |vm: &mut Vm| Some(forms::input_type(&core(vm).doc, t)) == kind;
+    if !before.is_empty() && still(vm) {
         let changed = kind.as_deref() == Some("checkbox") || !was_on(&before, core(vm), t);
         if changed && core(vm).in_page(t) {
             fire_input(vm, t);

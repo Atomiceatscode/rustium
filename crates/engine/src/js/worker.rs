@@ -263,6 +263,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 keep.insert(vm.to_text(n)?);
             }
             let global = vm.global;
+            vm.drop_constants();
             for k in vm.own_keys(global)? {
                 let name = vm.key_text(k).to_string();
                 if !keep.contains(&name) {

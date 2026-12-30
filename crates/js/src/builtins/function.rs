@@ -13,16 +13,9 @@ pub fn install(vm: &mut Vm) {
     vm.put(p, a::LENGTH.into(), Value::Num(0.0), C);
     vm.put(p, a::NAME.into(), empty, C);
     let ctor = vm.class("Function", 1, |vm, _, args| make(vm, args, "function", P::Function), P::Function);
-    vm.method(p, "apply", 2, |vm, this, args| {
-        if !vm.is_callable(this) {
-            let what = vm.describe(this);
-            return Err(vm.type_error(format!("Function.prototype.apply was called on {what}, which is not a function")));
-        }
-        let list = if arg(args, 1).is_nullish() { Vec::new() } else { vm.array_like(args[1])? };
-        vm.call(this, arg(args, 0), &list)
-    });
+    vm.method(p, "apply", 2, apply);
     vm.method(p, "bind", 1, bind);
-    vm.method(p, "call", 1, |vm, this, args| vm.call(this, arg(args, 0), args.get(1..).unwrap_or(&[])));
+    vm.method(p, "call", 1, call);
     vm.method(p, "toString", 0, to_string);
     let f = vm.symbol_method(p, SYM_HAS_INSTANCE, 1, |vm, this, args| Ok(vm.ordinary_instance_of(arg(args, 0), this)?.into()));
     vm.put(p, PropKey::Sym(SYM_HAS_INSTANCE), Value::Obj(f), 0);
@@ -39,6 +32,9 @@ pub fn install(vm: &mut Vm) {
     vm.put(thrower, a::NAME.into(), empty, 0);
     vm.heap[thrower].extensible = false;
     vm.set_intrinsic(P::ThrowTypeError, thrower);
+    if let Value::Obj(o) = vm.accessor(thrower.into(), thrower.into()) {
+        vm.set_intrinsic(P::StrictCallee, o);
+    }
     let t = vm.accessor(Value::Obj(thrower), Value::Obj(thrower));
     vm.put(p, a::CALLER.into(), t, C | ACCESSOR);
     vm.put(p, a::ARGUMENTS.into(), t, C | ACCESSOR);
@@ -61,6 +57,77 @@ pub fn install(vm: &mut Vm) {
             let s = vm.heap.shapes.with(base, a::LENGTH.into(), C);
             vm.fn_shapes[2] = vm.heap.shapes.with(s, a::NAME.into(), C);
         }
+    }
+}
+
+fn call(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
+    vm.call(this, arg(args, 0), args.get(1..).unwrap_or(&[]))
+}
+fn apply(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
+    if !vm.is_callable(this) {
+        let what = vm.describe(this);
+        return Err(vm.type_error(format!("Function.prototype.apply was called on {what}, which is not a function")));
+    }
+    let list = if arg(args, 1).is_nullish() { Vec::new() } else { vm.array_like(args[1])? };
+    vm.call(this, arg(args, 0), &list)
+}
+
+impl Vm {
+    /// Whether this is a function of the running script's own realm.
+    #[inline]
+    pub(crate) fn is_near(&self, f: ObjId) -> bool {
+        matches!(&self.heap.objs[f.i()].kind, Kind::Closure(c) if c.realm == self.realm)
+    }
+    /// Machine code is about to call `f` with `n` arguments that lie on the
+    /// stack from `at` on, behind the function and `this`. If that is only
+    /// `call` or `apply`, what they would call takes their place.
+    #[inline]
+    pub(crate) fn redirect(&mut self, f: ObjId, at: usize, n: usize) -> (ObjId, usize) {
+        let Kind::Native(native) = &self.heap.objs[f.i()].kind else { return (f, n) };
+        let (is_call, is_apply) = (native.f as usize == call as usize, native.f as usize == apply as usize);
+        let Value::Obj(to) = self.stack[at - 1] else { return (f, n) };
+        if !(is_call || is_apply) || native.realm != self.realm || !self.is_near(to) {
+            return (f, n);
+        }
+        let this = if n > 0 { self.stack[at] } else { Value::Undefined };
+        let count = if is_call {
+            for i in 1..n {
+                self.stack[at + i - 1] = self.stack[at + i];
+            }
+            n.saturating_sub(1)
+        } else {
+            match if n > 1 { self.stack[at + 1] } else { Value::Undefined } {
+                Value::Undefined | Value::Null => 0,
+                Value::Obj(list) => match self.lay_out(list, at) {
+                    Some(n) => n,
+                    None => return (f, n),
+                },
+                _ => return (f, n),
+            }
+        };
+        (self.stack[at - 2], self.stack[at - 1]) = (Value::Obj(to), this);
+        (to, count)
+    }
+    /// Puts what is in a list on the stack, if it is one of the usual kind.
+    pub(crate) fn lay_out(&mut self, list: ObjId, at: usize) -> Option<usize> {
+        let is_array = self.is_plain_array(list);
+        let o = &self.heap.objs[list.i()];
+        let all = match (&o.kind, &o.elems) {
+            (Kind::Array { len, .. }, _) if is_array => match o.list() {
+                Some(e) if e.len() == *len as usize => e,
+                None if *len == 0 => return Some(0),
+                _ => return None,
+            },
+            (Kind::Arguments { mapped, .. }, Elems::Dense(e)) if mapped.is_empty() && o.shape == self.arguments_shape.1 && matches!(o.slots[0], Value::Num(n) if n == e.len() as f64) => e,
+            _ => return None,
+        };
+        if at + all.len() + 1024 > STACK || all.iter().any(|v| v.is_empty()) {
+            return None;
+        }
+        for (to, v) in self.stack[at..at + all.len()].iter_mut().zip(all) {
+            *to = *v;
+        }
+        Some(all.len())
     }
 }
 

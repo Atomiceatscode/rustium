@@ -10,7 +10,7 @@ use rustium_css::selector::state::VALIDITY;
 use rustium_css::{Feature, MatchContext, PseudoElement, StyleTree, Stylesheet, Stylist, Viewport};
 use rustium_dom::{Document, Element, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
-use rustium_layout::{TextRun, layout_document, Scrollbars, FontContext, Fragment, FragmentKind, PageUnits};
+use rustium_layout::{marks, TextRun, layout_document, Scrollbars, FontContext, Fragment, FragmentKind, PageUnits};
 use rustium_net::{decode_sheet, mime_essence, Guard, Place, ReferrerPolicy, Request, Response};
 use rustium_paint::{along_run, part_of, run_length, run_piece, place_in,
     content_area, hit_test, space_below, Bar, Space, paint, Bitmap, Canvas, Hit, Rect, Resources, Scene, Scroll,
@@ -1243,9 +1243,28 @@ impl Core {
     }
     /// Reads the policies that a `<meta>` brings.
     pub(crate) fn read_meta(&mut self, n: NodeId) {
+        if self.doc.attr(n, "name").is_some_and(|m| m.eq_ignore_ascii_case("color-scheme")) {
+            self.read_schemes();
+        }
         self.apply_meta(n);
         if !self.coming.is_empty() && self.doc.element(n).is_some_and(brings_policy) {
             self.preload_more();
+        }
+    }
+    /// Finds out what colour schemes the page is made for, from the first
+    /// `<meta name=color-scheme>` that says so.
+    pub(crate) fn read_schemes(&mut self) {
+        let doc = &self.doc;
+        let names = |n: NodeId| {
+            let e = doc.element(n).filter(|e| e.is_html("meta") && e.attr("name").is_some_and(|m| m.eq_ignore_ascii_case("color-scheme")))?;
+            let l: Vec<String> = e.attr("content")?.split_ascii_whitespace().map(str::to_ascii_lowercase).collect();
+            let fine = |s: &String| s.starts_with(|c: char| c.is_alphabetic() || matches!(c, '-' | '_')) && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
+            (!l.is_empty() && l.iter().all(fine)).then(|| (l.iter().any(|s| s == "light"), l.iter().any(|s| s == "dark")))
+        };
+        let schemes = doc.descendants(doc.page).find_map(names).unwrap_or_default();
+        if schemes != self.viewport.schemes {
+            self.viewport.schemes = schemes;
+            self.dirty = Dirty::Sheets;
         }
     }
     fn apply_meta(&mut self, n: NodeId) {
@@ -1928,7 +1947,7 @@ impl Core {
     // ---- rendering ----------------------------------------------------
 
     pub fn set_viewport(&mut self, v: Viewport) {
-        let v = Viewport { no_script: !self.scripting, ..v };
+        let v = Viewport { no_script: !self.scripting, schemes: self.viewport.schemes, ..v };
         if v != self.viewport {
             self.viewport = v;
             if self.around.is_empty() {
@@ -2484,7 +2503,9 @@ impl Core {
                     out.insert(n, on);
                 }
             }
-            f.children.iter().for_each(|c| visit(c, out));
+            if f.children.has(marks::SCROLLS) {
+                f.children.iter().for_each(|c| visit(c, out));
+            }
         }
         let mut out = HashMap::default();
         let Some(l) = &self.layout else { return ([0.0; 2], out) };
@@ -2839,11 +2860,20 @@ impl Core {
     /// The boxes of a part of a text node, in viewport coordinates.
     pub(crate) fn text_rects(&self, n: NodeId, from: u32, to: u32) -> Vec<Rect> {
         let mut runs = Vec::new();
-        self.text_runs(&mut |m, r, f, run| {
-            if m == n {
-                runs.push((r, run, f.style.text.writing_mode));
+        match self.pieces_of(n, true) {
+            Some(all) => {
+                for (f, x, y) in all {
+                    if let FragmentKind::Text(run) = &f.kind {
+                        runs.push((Rect::new(x, y, f.w, f.h), run, f.style.text.writing_mode));
+                    }
+                }
             }
-        });
+            None => self.text_runs(&mut |m, r, f, run| {
+                if m == n {
+                    runs.push((r, run, f.style.text.writing_mode));
+                }
+            }),
+        }
         if from == to {
             // Where a caret would be.
             let after = |r: &&(Rect, &TextRun, WritingMode)| r.1.glyphs.iter().any(|g| g.at <= from);
@@ -2982,17 +3012,27 @@ impl Core {
             self.styles.get(n).is_some_and(|s| s.display.is_inline_box() || s.display == Display::Contents)
         };
         let boxless = |n: NodeId| self.styles.get(n).is_some_and(|s| s.display == Display::Contents);
-        let order = self.doc.flat_descendants(self.doc.page);
+        let is_block = |s: &rustium_css::ComputedStyle| s.display != Display::Contents && !s.display.is_inline_level() && !s.is_floating() && !s.is_out_of_flow();
+        // Those with blocks somewhere in them, the innermost first.
+        let mut order: Vec<(usize, NodeId)> = Vec::new();
+        let mut seen = rustium_dom::quick::HashSet::default();
+        for (k, _) in self.styles.elements().filter(|(_, s)| is_block(s)) {
+            let mut up = self.doc.flat_parent(k);
+            while let Some(n) = up.filter(|&n| is_inline(n) && seen.insert(n)) {
+                order.push((self.ancestors(Some(n)).len(), n));
+                up = self.doc.flat_parent(n);
+            }
+        }
+        order.sort_unstable_by_key(|o| std::cmp::Reverse(o.0));
         // What is in elements without a box, for what is around them.
         let mut through: HashMap<NodeId, Rect> = HashMap::default();
         let mut wide = rustium_dom::quick::HashSet::default();
-        for &n in order.iter().rev().filter(|&&n| is_inline(n)) {
+        for (_, n) in order {
             let mut area = found.get(&n).map(|f| f.rect);
             let mut blocks = false;
             for &k in self.doc.flat_children(n).iter() {
                 let Some(s) = self.styles.get(k) else { continue };
-                let block = !boxless(k) && !s.display.is_inline_level() && !s.is_floating() && !s.is_out_of_flow();
-                if !block && !wide.contains(&k) {
+                if !is_block(s) && !wide.contains(&k) {
                     continue;
                 }
                 if let Some(r) = through.get(&k).copied().or_else(|| found.get(&k).map(|f| f.rect)) {
@@ -3128,6 +3168,9 @@ pub(crate) struct Places {
     /// For each fragment its parent, and which child it is there.
     up: Vec<(u32, u32)>,
     first: HashMap<NodeId, u32>,
+    /// All fragments of each node, once somebody has asked a second time.
+    pieces: HashMap<NodeId, Vec<u32>>,
+    asked: bool,
 }
 
 impl Places {
@@ -3141,9 +3184,53 @@ impl Places {
             self.add(c, me, i as u32);
         }
     }
+    /// Notes which fragments are of which node, in the order of [`Self::add`].
+    fn add_pieces(&mut self, f: &Fragment, next: &mut u32) {
+        let me = *next;
+        *next += 1;
+        for n in f.node.into_iter().chain(f.split.filter(|&s| f.node != Some(s))) {
+            self.pieces.entry(n).or_default().push(me);
+        }
+        for c in &f.children {
+            self.add_pieces(c, next);
+        }
+    }
 }
 
 impl Core {
+    /// The fragments of a node, with their places in the viewport, if it is
+    /// worth to know them all: not for the first who asks. Fixed boxes stay
+    /// where they are if `fixed` says so.
+    pub(crate) fn pieces_of(&self, n: NodeId, fixed: bool) -> Option<Vec<(&Fragment, f32, f32)>> {
+        let root = self.layout.as_ref()?;
+        let mut all = self.places.borrow_mut();
+        if !std::mem::replace(&mut all.asked, true) {
+            return None;
+        }
+        if all.up.is_empty() {
+            all.add(root, 0, 0);
+        }
+        if all.pieces.is_empty() {
+            all.add_pieces(root, &mut 0);
+        }
+        let mut out = Vec::new();
+        for &at in all.pieces.get(&n).into_iter().flatten() {
+            let (mut at, mut path) = (at, Vec::new());
+            while at != 0 {
+                let (up, i) = all.up[at as usize];
+                path.push(i as usize);
+                at = up;
+            }
+            let (mut f, mut x, mut y) = (root, -self.scroll.page.0, -self.scroll.page.1);
+            for i in path.into_iter().rev() {
+                let (sx, sy) = f.node.and_then(|n| self.scroll.elements.get(&n).copied()).unwrap_or_default();
+                f = f.children.get(i)?;
+                (x, y) = if fixed && f.fixed { (f.x, f.y) } else { (x + f.x - sx, y + f.y - sy) };
+            }
+            out.push((f, x, y));
+        }
+        Some(out)
+    }
     /// The first fragment of an element, with its page position.
     pub(crate) fn fragment_of(&self, n: NodeId) -> Option<(&Fragment, f32, f32)> {
         let root = self.layout.as_ref()?;

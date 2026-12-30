@@ -207,16 +207,23 @@ fn may_insert(vm: &mut Vm, parent: NodeId, node: NodeId, child: Option<NodeId>, 
 
 fn insert_before(vm: &mut Vm, this: Value, args: Args) -> Res {
     let parent = node(vm, this)?;
-    let new = node_arg(vm, args, 0)?;
+    let new = child_arg(vm, args)?;
     let before = optional_node(vm, args, 1)?;
     check_insertion(vm, parent, new, before, None)?;
     core(vm).insert(parent, new, before);
     settle(vm);
     Ok(args[0])
 }
+/// A node to insert. Attributes are nodes too, but nothing's children.
+fn child_arg(vm: &mut Vm, args: Args) -> Res<NodeId> {
+    if super::collection::attr_of(vm, arg(args, 0)).is_some() {
+        return Err(failed(vm, "HierarchyRequestError", "Nodes of type '#attr' may not be inserted inside nodes of other types."));
+    }
+    node_arg(vm, args, 0)
+}
 fn append_child(vm: &mut Vm, this: Value, args: Args) -> Res {
     let parent = node(vm, this)?;
-    let new = node_arg(vm, args, 0)?;
+    let new = child_arg(vm, args)?;
     check_insertion(vm, parent, new, None, None)?;
     core(vm).insert(parent, new, None);
     settle(vm);
@@ -224,7 +231,7 @@ fn append_child(vm: &mut Vm, this: Value, args: Args) -> Res {
 }
 fn replace_child(vm: &mut Vm, this: Value, args: Args) -> Res {
     let parent = node(vm, this)?;
-    let (new, old) = (node_arg(vm, args, 0)?, node_arg(vm, args, 1)?);
+    let (new, old) = (child_arg(vm, args)?, node_arg(vm, args, 1)?);
     check_insertion(vm, parent, new, None, Some(old))?;
     core(vm).replace(parent, new, old);
     settle(vm);
@@ -495,8 +502,7 @@ fn set_html(vm: &mut Vm, n: NodeId, m: Markup) -> Res {
         }
     }
     let f = legacy_fragment(vm, target, &m)?;
-    core(vm).remove_children(target);
-    core(vm).insert(target, f, None);
+    core(vm).replace_all(target, f);
     settle(vm);
     Ok(Value::Undefined)
 }
@@ -513,9 +519,7 @@ fn set_outer(vm: &mut Vm, this: Value, args: Args) -> Res {
         return Err(failed(vm, "NoModificationAllowedError", "This element's parent is of type '#document', which is not an element node."));
     }
     let f = legacy_fragment(vm, parent, &m)?;
-    let next = core(vm).doc.next_sibling(n);
-    core(vm).remove(n);
-    core(vm).insert(parent, f, next);
+    core(vm).replace(parent, f, n);
     settle(vm);
     Ok(Value::Undefined)
 }
@@ -1373,7 +1377,7 @@ fn attach_shadow(vm: &mut Vm, this: Value, args: Args) -> Res {
 fn by_tag(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = node(vm, this)?;
     let name = text(vm, args, 0)?;
-    let lower = name.to_ascii_lowercase();
+    let lower = if is_html_doc(core(vm), n) { name.to_ascii_lowercase() } else { name.clone() };
     Ok(Value::Obj(new_collection(vm, c::HTML_COLLECTION, Items::Tag(n, name, lower))))
 }
 fn by_tag_ns(vm: &mut Vm, this: Value, args: Args) -> Res {
@@ -1942,7 +1946,7 @@ const DOCUMENT: &[M] = &[
     M::Get("head", relative!(|c, d| html_child(c, d, &["head"]))),
     M::Get("images", collection!(10, |c, n| c.doc.is_html(n, "img"))),
     M::Get("embeds", collection!(11, |c, n| c.doc.is_html(n, "embed"))),
-    M::Get("plugins", collection!(12, |c, n| c.doc.is_html(n, "embed"))),
+    M::Get("plugins", collection!(11, |c, n| c.doc.is_html(n, "embed"))),
     M::Get("links", collection!(13, is_link)),
     M::Get("forms", collection!(14, |c, n| c.doc.is_html(n, "form"))),
     M::Get("scripts", collection!(15, |c, n| c.doc.is_html(n, "script"))),

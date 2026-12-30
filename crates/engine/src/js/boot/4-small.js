@@ -58,6 +58,7 @@ if (N.isPage()) {
       return [new global.StaticRange({ startContainer, startOffset, endContainer, endOffset })];
     },
   });
+  N.handlers(ShadowRoot.prototype, ['slotchange']);
   N.handlers(Element.prototype, ['beforecopy', 'beforecut', 'beforepaste', 'search', 'fullscreenchange', 'fullscreenerror', 'webkitfullscreenchange', 'webkitfullscreenerror']);
   N.handlers(Document.prototype, ['beforecopy', 'beforecut', 'beforepaste', 'search', 'freeze', 'resume', 'prerenderingchange', 'pointerlockchange', 'pointerlockerror', 'webkitfullscreenchange', 'webkitfullscreenerror', 'pointerrawupdate']);
   for (const c of [HTMLElement, cls('SVGElement'), cls('MathMLElement')]) N.handlers(c.prototype, ['pointerrawupdate']);

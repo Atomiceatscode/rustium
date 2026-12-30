@@ -1290,6 +1290,11 @@ impl ComputedStyle {
                 )
         };
         let same = |a: &crate::raw::Raw, b: &crate::raw::Raw| a.iter().filter(|e| !paints(e.0)).all(|e| b.iter().any(|f| f == e));
+        // Lines go around the corners of some floats.
+        let round = |s: &Self| (s.border_radius.clone(), s.corner_shapes());
+        if !self.raw.is_empty() && self.raw("shape-outside").is_some() && round(self) != round(o) {
+            return false;
+        }
         same(&self.raw, &o.raw) && same(&o.raw, &self.raw) && s == *o && self.holds_fixed() == o.holds_fixed()
     }
 

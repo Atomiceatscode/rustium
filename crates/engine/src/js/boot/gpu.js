@@ -4,7 +4,7 @@
 // completed here, then go on as JSON; `rustium_gpu` knows objects by number and
 // says whether what is done with them is right.
 const { Object, Reflect, Map, Set, WeakMap, TypeError, RangeError, Promise, Event, Number, String, Math, Symbol, JSON, Uint8Array, ArrayBuffer, SECRET, extend, error, call, sequence, usv, isView, captureSinks, setTimeout,
-  offscreen, isTaken, contextOf, OffscreenCanvas, ImageData, imageBytes, ImageBitmap, isElement, frames, DOMException } = T;
+  offscreen, isTaken, contextOf, OffscreenCanvas, ImageData, isA, imageBytes, ImageBitmap, isElement, frames, DOMException } = T;
 const { read, among, flag, str, flt, dbl, event, shapes, REQUIRED, orNull } = T.makers();
 const how = {}, out = {};
 const reject = (name, message) => Promise.reject(error(name, message));
@@ -452,15 +452,15 @@ const IN_TEXTURE = [['aspect', aspect, 'all'], ['mipLevel', u32, 0], ['origin', 
 const inTexture = dict('GPUTexelCopyTextureInfo', IN_TEXTURE);
 /** What the native side can draw, for something that pages can. */
 function picture(v, what) {
-  if (v instanceof OffscreenCanvas || isElement(v, 'HTMLCanvasElement')) {
+  if (isA(v, 'OffscreenCanvas') || isElement(v, 'HTMLCanvasElement')) {
     if (isTaken(v)) throw error('InvalidStateError', `Failed to execute '${what}': The canvas has been handed over.`);
     if (!contextOf.has(v)) throw error('OperationError', `Failed to execute '${what}': The canvas has no context.`);
   }
-  if (v instanceof OffscreenCanvas) return offscreen(v);
+  if (isA(v, 'OffscreenCanvas')) return offscreen(v);
   if (frames.is?.(v)) { if (frames.closed(v)) throw error('InvalidStateError', `Failed to execute '${what}': The VideoFrame has been closed.`); return frames.bitmap(v); }
   return v;
 }
-const isPicture = (v) => v instanceof ImageData || v instanceof ImageBitmap || v instanceof OffscreenCanvas || frames.is?.(v) || ['HTMLImageElement', 'HTMLVideoElement', 'HTMLCanvasElement'].some((n) => isElement(v, n));
+const isPicture = (v) => isA(v, 'ImageData') || v instanceof ImageBitmap || isA(v, 'OffscreenCanvas') || frames.is?.(v) || ['HTMLImageElement', 'HTMLVideoElement', 'HTMLCanvasElement'].some((n) => isElement(v, n));
 const COPIED = new Set(['r8unorm', 'r16float', 'r32float', 'rg8unorm', 'rg16float', 'rg32float', 'rgba8unorm', 'rgba8unorm-srgb', 'bgra8unorm', 'bgra8unorm-srgb', 'rgb10a2unorm', 'rgba16float', 'rgba32float', 'rg11b10ufloat', 'r16unorm', 'rg16unorm', 'rgba16unorm']);
 const FROM = [['flipY', flag, false], ['origin', origin2, { x: 0, y: 0 }], ['source', (v) => { if (!isPicture(v)) throw new TypeError("Failed to read the 'source' property from 'GPUCopyExternalImageSourceInfo': The provided value is not of type '(ImageBitmap or ImageData or HTMLImageElement or HTMLVideoElement or VideoFrame or HTMLCanvasElement or OffscreenCanvas)'."); return v; }, REQUIRED]];
 how.GPUQueue = {
@@ -486,7 +486,7 @@ how.GPUQueue = {
     if (t.sampleCount > 1) return N.gpuComplain(s.id, 'Pictures cannot be copied to textures with several samples.');
     const bits = (from.flipY ? 1 : 0) | (to.premultipliedAlpha ? 2 : 0) | (to.colorSpace === 'srgb' ? 0 : 4), { x, y } = from.origin;
     let l = [picture(from.source, "copyExternalImageToTexture' on 'GPUQueue"), null, null];
-    if (from.source instanceof ImageData) l = imageBytes(from.source);
+    if (isA(from.source, 'ImageData')) l = imageBytes(from.source);
     N.gpuImage(s.id, json, ...l, x, y, bits);
   },
 };

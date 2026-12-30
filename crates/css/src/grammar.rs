@@ -691,6 +691,28 @@ fn tidy(name: &str, mut t: Vec<Token>) -> Vec<Token> {
         t = word.map_or(Vec::new(), |w| vec![Token::Ident(w.into()), Token::Whitespace]);
         t.push(angle);
     }
+    // The counter styles that everyone knows have one way of writing them.
+    if matches!(name, "list-style-type" | "list-style" | "content") {
+        let mut deep = 0;
+        let counts: Vec<bool> = t.iter().map(|t| {
+            deep = match t {
+                Token::Function(f) if matches!(&**f, "counter" | "counters") => 1,
+                Token::Comma if deep > 0 => deep + 1,
+                Token::CloseParen => 0,
+                _ => deep,
+            };
+            deep > 1
+        }).collect();
+        for (t, inside) in t.iter_mut().zip(counts) {
+            let Token::Ident(i) = t else { continue };
+            if (inside || name != "content") && i.bytes().any(|b| b.is_ascii_uppercase()) {
+                let low = i.to_ascii_lowercase();
+                if low == "none" || crate::counter_style::is_known(&low) {
+                    *i = low.into();
+                }
+            }
+        }
+    }
     if t.iter().any(|t| matches!(t, Token::Function(f) if f.ends_with("-gradient"))) {
         part_stops(&mut t);
     }

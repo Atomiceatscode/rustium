@@ -7,7 +7,7 @@ use rustium_css::style::{Display, Overflow, Skipping};
 use rustium_css::tokenizer::Token;
 use rustium_dom::{Namespace, NodeId};
 use rustium_js::vm::Vm;
-use rustium_layout::{Fragment, FragmentKind};
+use rustium_layout::{marks, Fragment, FragmentKind};
 use rustium_dom::quick::{HashMap, HashSet};
 
 /// How far outside of the viewport contents are kept ready, as a share of it.
@@ -131,7 +131,7 @@ impl Core {
                     out.sizes.insert(n, [kept[0].then_some(along), kept[1].then_some(over)]);
                 }
             }
-            if !s.skipped {
+            if !s.skipped && f.children.has(marks::SKIPS) {
                 f.children.iter().for_each(|c| visit(c, out));
             }
         }

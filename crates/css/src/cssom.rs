@@ -2,12 +2,14 @@
 
 use crate::flow::Course;
 use crate::parser::{block_end, parse_declarations, trim};
-use crate::properties::{is_known, supports};
+use crate::properties::is_known;
 use crate::style::*;
 use crate::tokenizer::{tokenize, tokenize_at, Token};
 use crate::math::gives;
 use crate::values::{Basis, Color, Cursor as Cur, Lp, Size, Units};
 use rustium_dom::quick::HashMap;
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 /// What is known about a property.
@@ -126,6 +128,39 @@ pub(crate) fn canonical(name: &str) -> &str {
     }
 }
 
+/// A value the way it is kept, or `None` if the property doesn't take it.
+fn checked<'a>(name: &str, value: &'a [Token]) -> Option<Cow<'a, [Token]>> {
+    thread_local! {
+        /// What came out for properties with a single word.
+        static WORDS: RefCell<HashMap<Box<str>, HashMap<Box<str>, Option<Vec<Token>>>>> = Default::default();
+    }
+    let check = || crate::grammar::arrange(name, value).filter(|v| accepts(name, v));
+    match trim(value) {
+        // Nothing needs to be looked up for the most common lengths.
+        [Token::Dimension(v, u)]
+            if v.is_finite()
+                && &**u == "px"
+                && (matches!(name, "top" | "left" | "right" | "bottom" | "margin-top" | "margin-left" | "margin-right" | "margin-bottom")
+                    || *v >= 0.0 && matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height")) =>
+        {
+            Some(trim(value).into())
+        }
+        [Token::Ident(w)] if w.len() < 32 => WORDS.with(|m| {
+            if let Some(v) = m.borrow().get(name).and_then(|l| l.get(&**w)) {
+                return v.clone().map(Cow::Owned);
+            }
+            let v = check().map(Cow::into_owned);
+            let mut m = m.borrow_mut();
+            let l = m.entry(name.into()).or_default();
+            if l.len() < 256 {
+                l.insert((&**w).into(), v.clone());
+            }
+            v.map(Cow::Owned)
+        }),
+        _ => check(),
+    }
+}
+
 /// Whether a declaration would be kept.
 pub fn accepts(name: &str, value: &[Token]) -> bool {
     let value = trim(value);
@@ -157,7 +192,7 @@ pub fn accepts(name: &str, value: &[Token]) -> bool {
         }
     }
     let Some(value) = &crate::grammar::arrange(name, value) else { return false };
-    supports(name, value) || (info(name).is_some() && !is_known(canonical(name)) && fits(name, value))
+    crate::properties::supports_arranged(name, value) || (info(name).is_some() && !is_known(canonical(name)) && fits(name, value))
 }
 
 /// Whether a value is one for a property that has no field in the computed style.
@@ -534,10 +569,7 @@ impl Block {
         }
         let value = old.as_deref().unwrap_or(value);
         let name = canonical(name);
-        let Some(value) = &crate::grammar::arrange(name, value) else { return false };
-        if !accepts(name, value) {
-            return false;
-        }
+        let Some(value) = &checked(name, value) else { return false };
         let mut changed = false;
         let all = expand(name, value);
         // What was not known of a shorthand does not matter any more.

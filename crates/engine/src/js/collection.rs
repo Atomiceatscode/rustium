@@ -503,10 +503,14 @@ fn document_named(vm: &mut Vm, d: NodeId, name: &str) -> Option<Value> {
 /// The controls of a form with a name, and as properties of the form itself
 /// also its images.
 fn form_named(vm: &mut Vm, form: NodeId, name: &str, images: bool) -> Option<Value> {
-    let list = html::form_elements(core(vm), form);
     if name.is_empty() {
         return None;
     }
+    // Every look at a property of a form comes here first, methods too.
+    if !core(vm).doc.may_be_called(name) && (!images || !core(vm).past_names.contains_key(&(form, name.to_string()))) {
+        return None;
+    }
+    let list = html::form_elements(core(vm), form);
     let doc = &core(vm).doc;
     let called = |n: &NodeId| doc.attr(*n, "id") == Some(name) || doc.attr(*n, "name") == Some(name);
     let mut found: Vec<NodeId> = list.into_iter().filter(called).collect();

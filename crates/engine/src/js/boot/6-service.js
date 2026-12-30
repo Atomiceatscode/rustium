@@ -452,7 +452,7 @@ function serviceScope(WorkerGlobalScope, scope) {
     },
   });
 
-  N.reduce([...IN_WORKERS.filter((n) => !/^(Worker|XMLHttpRequest.*|FileReaderSync)$/.test(n)), 'ServiceWorker', 'ServiceWorkerRegistration', 'ServiceWorkerContainer', 'NavigationPreloadManager'], ServiceWorkerGlobalScope.prototype);
+  N.reduce([...IN_WORKERS.filter((n) => !/^(Worker|XMLHttpRequest.*|FileReaderSync|FileSystemSyncAccessHandle|CropTarget|RestrictionTarget)$/.test(n)), 'ServiceWorker', 'ServiceWorkerRegistration', 'ServiceWorkerContainer', 'NavigationPreloadManager'], ServiceWorkerGlobalScope.prototype);
   delete URL.createObjectURL; delete URL.revokeObjectURL;
   N.handlers(global, ['activate', 'fetch', 'install', 'message', 'messageerror', 'notificationclick', 'notificationclose', 'push', 'pushsubscriptionchange', 'sync', 'periodicsync', 'backgroundfetchabort', 'backgroundfetchclick', 'backgroundfetchfail', 'backgroundfetchsuccess', 'canmakepayment', 'paymentrequest', 'cookiechange']);
   extend(global, {
