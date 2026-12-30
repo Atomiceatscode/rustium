@@ -150,8 +150,9 @@ pub struct Output {
     pub entries: Vec<u32>,
     /// See `Compiled::inside`.
     pub inside: usize,
-    /// Where other machine code can call the function.
+    /// Where other machine code can call the function, and use it with `new`.
     pub quick: Option<usize>,
+    pub make: Option<usize>,
 }
 
 /// What is known of the integer that a register of the frame holds.
@@ -329,6 +330,13 @@ fn is_native(op: &Op) -> bool {
     }
 }
 
+/// Whether a function can be used with `new`, if it is no generator or such.
+fn constructs(code: &Code) -> bool {
+    matches!(code.kind, FuncKind::Normal | FuncKind::Constructor | FuncKind::DerivedConstructor)
+}
+/// Added to the register for the result, for `called`.
+const MAKES: u64 = 1 << 16;
+
 /// The machine code of a function.
 /// `ops` are the instructions of `code`, some in the way they should be done.
 pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op], plans: &HashMap<usize, Plan>) -> Option<Output> {
@@ -453,14 +461,15 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op], plans: &HashMap<usize, Pla
     }
     let simple = code.rest.is_none() && code.arguments.is_none() && !code.is_async && !code.is_generator;
     let normal = !matches!(code.kind, FuncKind::Constructor | FuncKind::DerivedConstructor);
-    let quick = (simple && normal && code.nregs < 200).then(|| {
+    let called = (simple && code.nregs < 200).then(|| {
         let at = g.asm.code.len();
         g.called(vm.stack.0.as_ptr() as usize);
         at
     });
+    let (quick, make) = (called.filter(|_| normal), called.filter(|_| constructs(code)));
     g.shared();
     g.asm.finish();
-    Some(Output { bytes: g.asm.code, entries, inside, quick })
+    Some(Output { bytes: g.asm.code, entries, inside, quick, make })
 }
 
 /// Code that calls the machine code of a function as other machine code would,
@@ -1482,6 +1491,37 @@ impl Gen<'_> {
         }
     }
 
+    /// Makes an object with a constructor that has machine code, too.
+    fn new_op(&mut self, pc: usize, d: Reg, f: Reg, n: u16) {
+        let slow = self.slow();
+        let back = self.asm.label();
+        self.asm.load(RCX, ENTRY);
+        self.asm.int32(RDX, pc as u32);
+        self.call(calls::make as *const () as usize);
+        self.asm.test(true, RAX, RAX);
+        self.asm.jcc(Cc::E, slow);
+        self.asm.mov(R9, RAX);
+        self.asm.load(RCX, ENTRY);
+        self.asm.load(OBJS, M(RCX, offset_of!(Entry, objs) as i32));
+        self.asm.load32(RDI, payload(f));
+        self.asm.mov(RAX, RDI);
+        self.object_at(RAX);
+        self.asm.load(RAX, M(RAX, KIND + 8));
+        self.asm.load(R8, M(RAX, offset_of!(Closure, code) as i32));
+        self.asm.int32(RCX, n as u32);
+        self.asm.lea(RDX, tag(f + 2));
+        self.asm.address(RSI, back);
+        self.asm.address(R10, slow);
+        self.asm.int64(R11, (pc as u64 + 1) | (d as u64 | MAKES) << 32);
+        self.asm.jmp_reg(R9);
+        self.asm.bind(back);
+        for r in self.after.iter() {
+            if let Some(x) = self.home(r) {
+                self.asm.load_f64(x, payload(r));
+            }
+        }
+    }
+
     /// Where `call_op` of other functions goes. It has these in registers:
     /// `rax` the closure, `rdi` its object, `r8` its code, `ecx` the number of
     /// arguments, `rdx` where they are, `rsi` where to go on afterwards, `r11`
@@ -1534,6 +1574,19 @@ impl Gen<'_> {
         self.asm.store8(at(offset_of!(Frame, construct)), 0);
         self.asm.store8(at(offset_of!(Frame, plain)), 1);
         self.asm.store(at(offset_of!(Frame, back)), RSI);
+        if constructs(code) {
+            let fine = self.asm.label();
+            self.asm.alu_int(CMP, false, R11, MAKES as i32);
+            self.asm.jcc(Cc::B, fine);
+            self.asm.store8(at(offset_of!(Frame, construct)), 1);
+            self.asm.store8(at(offset_of!(Frame, plain)), 0);
+            self.asm.load(R10, ENTRY);
+            self.asm.load(RSI, M(R10, offset_of!(Entry, value) as i32));
+            self.asm.load(RDI, M(R10, offset_of!(Entry, value) as i32 + 8));
+            self.asm.store(at(offset_of!(Frame, new_target)), RSI);
+            self.asm.store(at(offset_of!(Frame, new_target) + 8), RDI);
+            self.asm.bind(fine);
+        }
         self.asm.load32(ENV, M(RAX, offset_of!(Closure, env) as i32));
         self.asm.store32(at(offset_of!(Frame, env)), ENV);
         self.asm.mov(REGS, RDX);
@@ -1597,6 +1650,17 @@ impl Gen<'_> {
         self.asm.store(vm_at(offset_of!(Vm, tries) + self.vec.len as usize), RAX);
         self.asm.load(RCX, tag(s));
         self.asm.load(RDX, payload(s));
+        if constructs(self.code) {
+            // `new` gives the new object unless this is one.
+            let fine = self.asm.label();
+            self.asm.is_zero8(last(offset_of!(Frame, construct)));
+            self.asm.jcc(Cc::E, fine);
+            self.asm.alu_int(CMP, true, RCX, OBJ);
+            self.asm.jcc(Cc::E, fine);
+            self.asm.load(RCX, M(REGS, -16));
+            self.asm.load(RDX, M(REGS, -8));
+            self.asm.bind(fine);
+        }
         self.asm.load(RDI, caller(offset_of!(Frame, base)));
         self.asm.mov(REGS, RDI);
         self.asm.shift_int(LEFT, true, REGS, 4);
@@ -1831,7 +1895,35 @@ impl Gen<'_> {
 
     fn op(&mut self, vm: &mut Vm, pc: usize, op: &Op) {
         match *op {
-            Op::New { .. } | Op::Super { .. } => self.help(pc, CALL()),
+            Op::SetGlobal { s, c, .. } if c != NO_CACHE => {
+                // The place of a variable made with `let` that isn't constant
+                // and has a value already.
+                let slow = self.slow();
+                self.asm.alu_mem_int(CMP, false, cache(c, C_SHAPE), 0);
+                self.asm.jcc(Cc::E, slow);
+                self.asm.load32(RDX, cache(c, C_SLOT));
+                self.asm.mul_int(RDX, RDX, size_of::<(Value, bool)>() as i32);
+                self.asm.alu_mem(PLUS, true, RDX, M(VM, offset_of!(Vm, lexicals) as i32 + self.vec.ptr));
+                self.copy(M(RDX, offset_of!((Value, bool), 0) as i32), tag(s));
+            }
+            Op::New { d, f, n } | Op::Super { d, f, n } => self.new_op(pc, d, f, n),
+            Op::InitFields { f, .. } => {
+                // Most classes have none.
+                let (slow, none) = (self.slow(), self.asm.label());
+                self.asm.alu_mem_int(CMP, true, tag(f), OBJ);
+                self.asm.jcc(Cc::NE, slow);
+                self.asm.load32(RAX, payload(f));
+                self.object_at(RAX);
+                self.asm.alu_mem_int(CMP, false, M(RAX, KIND), CLOSURE_KIND);
+                self.asm.jcc(Cc::NE, slow);
+                self.asm.load(RAX, M(RAX, KIND + 8));
+                self.asm.load(RAX, M(RAX, offset_of!(Closure, class) as i32));
+                self.asm.test(true, RAX, RAX);
+                self.asm.jcc(Cc::E, none);
+                self.asm.alu_mem_int(CMP, true, M(RAX, offset_of!(ClassPart, fields) as i32 + self.vec.len), 0);
+                self.asm.jcc(Cc::NE, slow);
+                self.asm.bind(none);
+            }
             Op::Call { d, f, n } => self.call_op(pc, d, f, n),
             Op::Quick { d, f, .. } => self.quick(vm, pc, d, f),
             Op::Return { s } => self.return_op(vm.stack.0.as_ptr() as usize, s),

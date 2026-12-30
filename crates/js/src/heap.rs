@@ -7,6 +7,7 @@
 
 use crate::shared::Block;
 use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 use crate::ast::Func;
 use crate::atoms::{Atom, Atoms};
@@ -263,6 +264,11 @@ impl std::ops::IndexMut<usize> for ShapeList {
 pub struct Shapes {
     list: ShapeList,
     roots: FastMap<Option<ObjId>, ShapeId>,
+    /// Those that were asked for last, until the next collection.
+    near: Vec<(u32, ShapeId)>,
+    /// The property that is being added has its name from the text of a
+    /// script. There are only so many of those, so they always share shapes.
+    pub(crate) named: bool,
     /// Shapes that objects got from all properties of another: the shapes of
     /// both, the epoch if it matters, and the result.
     joined: Vec<(ShapeId, ShapeId, u32, ShapeId)>,
@@ -274,6 +280,7 @@ pub struct Shapes {
 }
 
 const JOINED: usize = 512;
+const NEAR: usize = 256;
 fn joined_place(from: ShapeId, to: ShapeId) -> usize {
     (from.0.wrapping_mul(31) ^ to.0) as usize % JOINED
 }
@@ -383,6 +390,18 @@ impl Shapes {
 
     /// The shape of empty objects with this prototype.
     pub fn root(&mut self, proto: Option<ObjId>) -> ShapeId {
+        let Some(p) = proto else { return self.root_of(proto) };
+        if let Some(&(q, s)) = self.near.get(p.i() % NEAR) {
+            if q == p.0 {
+                return s;
+            }
+        }
+        let s = self.root_of(proto);
+        self.near.resize(NEAR, (u32::MAX, ShapeId(0)));
+        self.near[p.i() % NEAR] = (p.0, s);
+        s
+    }
+    fn root_of(&mut self, proto: Option<ObjId>) -> ShapeId {
         if let Some(&s) = self.roots.get(&proto) {
             return s;
         }
@@ -460,7 +479,7 @@ impl Shapes {
         // Objects used as dictionaries should not leave a trail of shapes.
         // Many kinds of objects begin with an empty one, though.
         let most = if len < 4 { 2048 } else { 64 };
-        if s.transitions.list.len() > most || len > 512 {
+        if (s.transitions.list.len() > most && !self.named) || len > 512 {
             let table = Rc::new(RefCell::new(copy_table(&table.borrow(), len)));
             return self.add(Shape { proto, table, len, transitions: Next::default(), unique: true, plain: Cell::default() });
         }
@@ -1190,7 +1209,7 @@ impl Places {
     /// What will be given out soon.
     #[inline(always)]
     fn soon(&self) -> Option<u32> {
-        self.ids.get(self.left.wrapping_sub(4)).copied()
+        self.ids.get(self.left.wrapping_sub(10)).copied()
     }
     #[inline(always)]
     fn pop(&mut self) -> Option<u32> {
@@ -1242,6 +1261,10 @@ pub struct Heap {
     pub syms: Vec<Symbol>,
     bigs: Vec<Option<Rc<BigInt>>>,
     free_bigs: Places,
+    /// How much is allocated between two collections.
+    nursery: usize,
+    /// The memory of functions that are gone, for the next ones.
+    spare: Vec<Box<MaybeUninit<Closure>>>,
     pub shapes: Shapes,
     pub atoms: Atoms,
     /// Strings of atoms, made when first needed.
@@ -1321,6 +1344,8 @@ impl Default for Heap {
             syms: Vec::new(),
             bigs: Vec::new(),
             free_bigs: Places::default(),
+            nursery: NURSERY,
+            spare: Vec::new(),
             shapes: Shapes::default(),
             atoms: Atoms::default(),
             atom_strs: Vec::new(),
@@ -1385,6 +1410,13 @@ impl Heap {
 
     // ---- allocation ---------------------------------------------------
 
+    pub fn new_function(&mut self, shape: ShapeId, c: Closure) -> ObjId {
+        let c = match self.spare.pop() {
+            Some(room) => Box::write(room, c),
+            None => Box::new(c),
+        };
+        self.new_obj(shape, Kind::Closure(c))
+    }
     pub fn new_obj(&mut self, shape: ShapeId, kind: Kind) -> ObjId {
         self.allocated += 160;
         let id = match self.free_objs.pop() {
@@ -1711,6 +1743,7 @@ impl Heap {
         envs: impl Iterator<Item = EnvId>,
         retired: &mut Vec<Retired>,
     ) -> Vec<(Value, Value)> {
+        let (begun, before) = (std::time::Instant::now(), self.grown);
         let mut m = std::mem::take(&mut self.marks);
         if all {
             [&mut m.objs, &mut m.strs, &mut m.envs, &mut m.bigs].into_iter().for_each(Vec::clear);
@@ -1776,7 +1809,16 @@ impl Heap {
         m.weak.clear();
         self.marks = m;
         self.allocated = 0;
-        self.threshold = NURSERY;
+        // Where much is looked at each time, that should not be done so often.
+        if !all {
+            let few = self.grown - before < self.nursery / 4;
+            self.nursery = match begun.elapsed().as_micros() {
+                2000.. if few => (self.nursery * 2).min(NURSERY * 8),
+                1000.. if few => self.nursery,
+                _ => (self.nursery / 2).max(NURSERY),
+            };
+        }
+        self.threshold = self.nursery;
         finalized
     }
 
@@ -2162,7 +2204,17 @@ impl Heap {
     /// Empties the place of an object.
     fn drop_obj(&mut self, i: usize) {
         let o = &mut self.objs[i];
-        o.kind = Kind::Free;
+        if let Kind::Closure(c) = std::mem::replace(&mut o.kind, Kind::Free) {
+            if self.spare.len() < 8192 {
+                let c = Box::into_raw(c);
+                // SAFETY: what is in the box is dropped, and then the box is
+                // only used as one without anything in it.
+                self.spare.push(unsafe {
+                    std::ptr::drop_in_place(c);
+                    Box::from_raw(c.cast())
+                });
+            }
+        }
         // Small buffers serve the next object, which saves a trip to the
         // system's allocator.
         if o.slots.capacity() <= 8 {
@@ -2252,6 +2304,7 @@ impl Heap {
         self.free_bigs.free(dead.drain(..));
         // An object index can be used again, so its shape must not survive.
         self.shapes.roots.retain(|p, _| p.is_none_or(|p| m.objs[p.i()]));
+        self.shapes.near.clear();
         self.shapes.sweep(shapes.iter().enumerate().filter(|s| *s.1).map(|s| ShapeId(s.0 as u32)));
         (self.settled, self.grown, self.passed, self.full) = (live, 0, 0, false);
     }
@@ -2302,13 +2355,14 @@ impl Heap {
         ids.iter().for_each(|&i| self.bigs[i as usize] = None);
         self.free_bigs.free(ids.into_iter());
         self.shapes.roots.retain(|p, _| p.is_none_or(|p| m.objs[p.i()]));
+        self.shapes.near.clear();
         self.grown += kept;
         self.passed += self.allocated;
     }
 }
 
-/// How much is allocated between two collections. About what fits in the
+/// The least that is allocated between two collections. About what fits in the
 /// processor's cache, so that places are used again while they are there.
-const NURSERY: usize = 16 << 20;
+const NURSERY: usize = 4 << 20;
 
 pub const MAX_STRING: usize = (1 << 29) - 24;

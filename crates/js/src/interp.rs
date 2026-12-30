@@ -309,7 +309,7 @@ impl Vm {
                         }
                         set!(d, v);
                     }
-                    Op::SetGlobal { s, name } => tri!(self.set_global(name, r!(s), code.strict)),
+                    Op::SetGlobal { s, c, name } => tri!(self.put_global(&code, c, name, r!(s))),
                     Op::InitGlobal { s, name } => tri!(self.init_global(name, r!(s))),
                     Op::DeclareGlobals => tri!(self.declare_globals(&code)),
                     Op::CheckGlobalFuncs => tri!(self.check_functions(&code.globals.functions)),
@@ -1628,7 +1628,14 @@ impl Vm {
         Err(self.not_defined(name))
     }
 
-    pub(crate) fn set_global(&mut self, name: Atom, v: Value, strict: bool) -> Res<()> {
+    pub(crate) fn put_global(&mut self, code: &Code, c: u16, name: Atom, v: Value) -> Res<()> {
+        if let (Some(slot), Some(c)) = (self.set_global(name, v, code.strict)?, code.caches.get(c as usize)) {
+            c.set(Cache { shape: 1, holder: LEXICAL, slot, epoch: 0 });
+        }
+        Ok(())
+    }
+    /// Gives the number of the variable if it was made with `let`.
+    pub(crate) fn set_global(&mut self, name: Atom, v: Value, strict: bool) -> Res<Option<u32>> {
         if let Some(&i) = self.lexical_index.get(&name) {
             let (old, constant) = self.lexicals[i as usize];
             if old.is_empty() {
@@ -1638,9 +1645,16 @@ impl Vm {
                 return Err(self.type_error("Assignment to constant variable."));
             }
             self.lexicals[i as usize].0 = v;
-            return Ok(());
+            return Ok(Some(i));
         }
         let g = self.global;
+        if let Some((slot, attrs)) = self.heap.shapes.find(self.heap[g].shape, name.into()) {
+            if attrs & (W | ACCESSOR) == W && !self.heap[g].slots[slot].is_empty() {
+                self.heap.touch(g);
+                self.heap[g].slots[slot] = v;
+                return Ok(None);
+            }
+        }
         if strict && !self.has_property(g, name.into())? {
             return Err(self.not_defined(name));
         }
@@ -1648,7 +1662,7 @@ impl Vm {
         if !ok && strict {
             return Err(self.assign_error(g, name.into()));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn init_global(&mut self, name: Atom, v: Value) -> Res<()> {
@@ -1657,7 +1671,7 @@ impl Vm {
                 self.lexicals[i as usize].0 = v;
                 Ok(())
             }
-            None => self.set_global(name, v, false),
+            None => self.set_global(name, v, false).map(drop),
         }
     }
 
@@ -1871,7 +1885,9 @@ impl Vm {
         }
         let (old, n) = (obj.shape, obj.slots.len());
         if matches!(obj.kind, Kind::Ordinary) {
+            self.heap.shapes.named = true;
             self.put(id, name.into(), v, WEC);
+            self.heap.shapes.named = false;
         } else {
             self.create(id, name, v)?;
         }
@@ -1907,7 +1923,9 @@ impl Vm {
                     return Ok(());
                 }
                 None if obj.extensible && self.can_add(id, key) => {
+                    self.heap.shapes.named = c != NO_CACHE;
                     self.put(id, key, v, WEC);
+                    self.heap.shapes.named = false;
                     let obj = &self.heap[id];
                     let new = obj.shape;
                     if let (Some(cache), true) = (code.caches.get(c as usize), stable && !obj.is_proto) {

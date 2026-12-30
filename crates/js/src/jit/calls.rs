@@ -5,6 +5,7 @@
 //! code: it changes the registers over to the new frame and jumps there.
 
 use super::{warm, Entry, FAILED, RETURNED};
+use crate::ast::FuncKind;
 use crate::atoms as a;
 use crate::code::*;
 use crate::heap::*;
@@ -165,7 +166,17 @@ pub extern "win64" fn call(e: &mut Entry, pc: u32) -> usize {
             }
             match vm.enter_constructor(id, id, at, n as usize, d) {
                 Ok(true) => e.arrive(vm),
-                Ok(false) => e.exit(pc),
+                Ok(false) => {
+                    // SAFETY: as for native functions above.
+                    let args = unsafe { std::slice::from_raw_parts(e.regs.add(f as usize + 2), n as usize) };
+                    match vm.construct(id, args, id) {
+                        Ok(o) => {
+                            vm.stack[base + d as usize] = Value::Obj(o);
+                            e.done(vm)
+                        }
+                        Err(x) => e.fail(x),
+                    }
+                }
                 Err(x) => e.fail(x),
             }
         }
@@ -181,6 +192,62 @@ pub extern "win64" fn call(e: &mut Entry, pc: u32) -> usize {
         }
         _ => e.exit(pc),
     }
+}
+
+/// Prepares `new` or `super()` with a constructor that has machine code: makes
+/// the object and gives where to call it, or 0 if `call` has to do it.
+pub extern "win64" fn make(e: &mut Entry, pc: u32) -> usize {
+    // SAFETY: as above.
+    let (vm, code) = unsafe { (&mut *e.vm, &*e.code) };
+    if vm.heap.wants_collection() || vm.stress {
+        return 0;
+    }
+    vm.pc = pc as usize;
+    let (at, id, target) = match code.ops[pc as usize] {
+        Op::New { f, .. } => {
+            let at = e.base + f as usize + 2;
+            let Value::Obj(id) = vm.stack[at - 2] else { return 0 };
+            (at, id, id)
+        }
+        Op::Super { f, .. } => {
+            let at = e.base + f as usize + 2;
+            let (Value::Obj(active), Value::Obj(target)) = (vm.stack[at - 2], vm.stack[at - 1]) else { return 0 };
+            let active = &vm.heap.objs[active.i()];
+            let (Kind::Closure(_), Some(parent)) = (&active.kind, vm.heap.shapes.get(active.shape).proto) else { return 0 };
+            (at, parent, target)
+        }
+        _ => return 0,
+    };
+    let Kind::Closure(c) = &vm.heap.objs[id.i()].kind else { return 0 };
+    let Some(callee) = &c.code else { return 0 };
+    let to = callee.heat.make();
+    let frames = vm.frames.len();
+    // What it needs is there, or it would have to give all this up again.
+    if to == 0 || c.realm != vm.realm || c.is_default() || frames >= vm.frames.capacity() || frames >= MAX_FRAMES || at + callee.nregs as usize + 1024 >= STACK {
+        return 0;
+    }
+    let this = if callee.kind == FuncKind::DerivedConstructor {
+        Value::Empty
+    } else {
+        let t = &vm.heap.objs[target.i()];
+        if !matches!(t.kind, Kind::Closure(_)) {
+            return 0;
+        }
+        let Some((slot, attrs)) = vm.heap.shapes.find(t.shape, a::PROTOTYPE.into()) else { return 0 };
+        let Value::Obj(proto) = t.slots[slot] else { return 0 };
+        if attrs & ACCESSOR != 0 {
+            return 0;
+        }
+        vm.heap.temps.truncate(e.temps);
+        let shape = vm.shape_for(Some(proto));
+        let o = vm.heap.new_obj(shape, Kind::Ordinary);
+        e.objs = vm.heap.objs.as_mut_ptr();
+        Value::Obj(o)
+    };
+    vm.stack[at - 2] = Value::Obj(id);
+    vm.stack[at - 1] = this;
+    e.value = Value::Obj(target);
+    to
 }
 
 /// Whether `step` can run an instruction.
@@ -720,8 +787,8 @@ fn one<const K: u8>(vm: &mut Vm, code: &Code, base: usize, pc: usize) -> Result<
             (d, Value::Bool(vm.delete_op(o, k, code.strict)?))
         }
         Op::Regex { d, i } => (d, vm.regex_literal(&code.regexes[i as usize])?),
-        Op::SetGlobal { s, name } => {
-            vm.set_global(name, r(vm, s), code.strict)?;
+        Op::SetGlobal { s, c, name } => {
+            vm.put_global(code, c, name, r(vm, s))?;
             return Ok(After::Next);
         }
         _ => return Ok(After::Leave),

@@ -911,7 +911,7 @@ impl Vm {
             class: None,
         };
         self.heap.allocated += 200;
-        let o = self.heap.new_obj(shape, Kind::Closure(Box::new(c)));
+        let o = self.heap.new_function(shape, c);
         // There may be room from an earlier object.
         let slots = &mut self.heap[o].slots;
         slots.reserve_exact(2 + has_proto as usize);

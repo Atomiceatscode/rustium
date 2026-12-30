@@ -51,7 +51,7 @@ pub enum Op {
     GetGlobal { d: Reg, c: u16, name: Atom },
     /// Like `GetGlobal`, giving `undefined` for unknown names.
     GetGlobalOr { d: Reg, c: u16, name: Atom },
-    SetGlobal { s: Reg, name: Atom },
+    SetGlobal { s: Reg, c: u16, name: Atom },
     InitGlobal { s: Reg, name: Atom },
     DeclareGlobals,
     /// Fails if the functions of `eval` code cannot become globals.

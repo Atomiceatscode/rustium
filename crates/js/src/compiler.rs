@@ -475,7 +475,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             Place::Import { .. } => drop(self.emit(Op::ThrowConst { name })),
-            Place::Global => drop(self.emit(Op::SetGlobal { s, name })),
+            Place::Global => drop(self.set_global(s, name)),
         }
         if let Some(j) = done {
             self.patch(j);
@@ -495,6 +495,10 @@ impl<'a> Compiler<'a> {
         self.mark_ready(name);
     }
 
+    fn set_global(&mut self, s: Reg, name: Atom) -> usize {
+        let c = self.cache();
+        self.emit(Op::SetGlobal { s, c, name })
+    }
     fn mark_ready(&mut self, name: Atom) {
         let tree = self.unit.tree.clone();
         if let Some(o) = self.open.last_mut() {
@@ -1055,10 +1059,10 @@ impl<'a> Compiler<'a> {
                     self.emit(Op::SetDyn { o, s, name });
                     let done = self.jump();
                     self.patch(skip);
-                    self.emit(Op::SetGlobal { s, name });
+                    self.set_global(s, name);
                     self.patch(done);
                 } else {
-                    self.emit(Op::SetGlobal { s, name });
+                    self.set_global(s, name);
                 }
             }
         }

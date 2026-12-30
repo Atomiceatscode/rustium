@@ -136,12 +136,18 @@ pub struct Heat {
     wrong: Cell<u32>,
     /// Where machine code can call the function, or 0.
     quick: Cell<usize>,
+    /// The same for `new`.
+    make: Cell<usize>,
 }
 
 /// Where `quick` is in it.
 const QUICK: usize = std::mem::offset_of!(Heat, quick);
 
 impl Heat {
+    #[inline(always)]
+    fn make(&self) -> usize {
+        self.make.get()
+    }
     /// Where a `Bridge` finds the function, or 0.
     #[inline(always)]
     pub fn quick(&self) -> usize {
@@ -175,6 +181,7 @@ impl Heat {
             if made < 5 && n > 20 << (2 * made) {
                 self.wrong.set(0);
                 self.quick.set(0);
+                self.make.set(0);
                 self.code.set(None);
             }
         }
@@ -275,9 +282,10 @@ fn compile(vm: &mut Vm, code: &Code) -> Option<Box<Compiled>> {
             ops[pc] = Op::Quick { d, f, n, num: inline::is_number(plan) };
         }
     }
-    let gen::Output { bytes, entries, inside, quick } = gen::generate(vm, code, &ops, &plans)?;
+    let gen::Output { bytes, entries, inside, quick, make } = gen::generate(vm, code, &ops, &plans)?;
     let (base, chunk) = vm.machine_code.add(&bytes)?;
     code.heat.quick.set(quick.map_or(0, |q| base as usize + q));
+    code.heat.make.set(make.map_or(0, |q| base as usize + q));
     Some(Box::new(Compiled { entries, base, inside, _chunk: chunk, _inlined: inline::held(&plans) }))
 }
 #[cfg(not(target_arch = "x86_64"))]
