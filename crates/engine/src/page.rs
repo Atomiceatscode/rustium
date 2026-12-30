@@ -159,6 +159,13 @@ impl Page {
             }
         }
     }
+    /// The same, unless style sheets are on their way without which nothing of
+    /// the page is shown.
+    pub fn update_shown(&mut self) {
+        if !self.awaits_looks() || self.js.timers.now() > js::window::LOOKS {
+            self.update();
+        }
+    }
     pub fn needs_update(&self) -> bool {
         let frames = match &self.inner {
             Inner::Plain(_) => Vec::new(),

@@ -107,18 +107,20 @@ pub(crate) fn now(vm: &mut Vm) -> f64 {
 /// When a page has something to do again.
 pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
     let t = &core.js.timers;
-    if !core.tasks.is_empty() || !core.actions.is_empty() || !t.idle.is_empty() || core.js.scripts.hurry || core.has_storage_news() {
+    let first = script::comes_first(core);
+    if !core.tasks.is_empty() || !core.actions.is_empty() || !t.idle.is_empty() || core.js.scripts.hurry || core.js.scripts.has_late() && !first || core.has_storage_news() {
         return Some(Instant::now());
     }
     let refits = core.refitted && !core.choosing.is_empty();
     // Nobody sees frames of a hidden page.
     let holds = core.transition.holds() || core.js.scripts.hidden;
-    let frame = !holds && (core.is_crossing() || refits || core.wonders() || !t.frames.is_empty() || (t.watching && t.seen != core.generation));
+    let frame = !holds && (first || core.is_crossing() || refits || core.wonders() || !t.frames.is_empty() || (t.watching && t.seen != core.generation));
     let frame = frame.then_some(t.last_frame + FRAME);
     let glide = core.is_moving().then_some(core.motion.now + FRAME);
     let glide = glide.filter(|_| !core.js.scripts.hidden);
     let vitals = super::vitals::wake(core).filter(|_| !core.js.scripts.hidden).map(|w| w.max(t.last_frame + FRAME));
     let frame = [frame, glide, vitals, super::motion::wake(core).filter(|_| !holds)].into_iter().flatten().reduce(f64::min);
+    let frame = frame.map(|f| if core.awaits_looks() { f.max(LOOKS) } else { f });
     let timer = t.list.iter().map(|t| t.due).reduce(f64::min);
     let due = match (frame, timer) {
         (Some(a), Some(b)) => a.min(b),
@@ -126,6 +128,10 @@ pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
     };
     Some(t.start + Duration::from_secs_f64((due / 1000.0).max(0.0)))
 }
+
+/// How long into a page's life style sheets that are still to come keep it from
+/// having frames, in milliseconds.
+pub(crate) const LOOKS: f64 = 5000.0;
 
 /// Whether a page has work left that will finish soon.
 pub(crate) fn is_busy(core: &Core, within: f64) -> bool {
@@ -214,7 +220,7 @@ pub(super) fn tick_until(vm: &mut Vm, end: Option<Instant>) {
         }
     }
     let time = now(vm);
-    let holds = core(vm).transition.holds() || js(vm).scripts.hidden;
+    let holds = core(vm).transition.holds() || js(vm).scripts.hidden || core(vm).awaits_looks() && time < LOOKS;
     if time - core(vm).motion.now >= FRAME - 1.0 && !holds {
         super::motion::frame(vm, time);
         core(vm).step_glides(time);
@@ -383,7 +389,8 @@ pub(super) fn frame(vm: &mut Vm, time: f64) {
     let reveals = !core(vm).revealed && started(core(vm));
     let t = &mut js(vm).timers;
     let is_idle = t.frames.is_empty() && !t.watching && !reveals;
-    let is_idle = is_idle && !core(vm).is_crossing();
+    let first = script::comes_first(core(vm));
+    let is_idle = is_idle && !first && !core(vm).is_crossing();
     if is_idle && core(vm).placed.is_empty() && !core(vm).has_skipping() && !core(vm).refitted && core(vm).choosing.is_empty() && core(vm).holders.is_empty() && !core(vm).wonders() {
         return;
     }
@@ -423,6 +430,10 @@ pub(super) fn frame(vm: &mut Vm, time: f64) {
     // What a frame shows is what boxes with fallbacks stay with.
     super::frames::refit(vm);
     core(vm).update();
+    if first {
+        // The scripts that waited go on.
+        (js(vm).scripts.seen, js(vm).scripts.hurry) = (true, true);
+    }
     if core(vm).look_at_scrolling() {
         core(vm).update();
     }

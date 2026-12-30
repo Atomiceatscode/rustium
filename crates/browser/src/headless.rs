@@ -193,7 +193,7 @@ fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Opti
     let mut input = Script::default();
     loop {
         page.tick();
-        page.update();
+        page.update_shown();
         let mut done = false;
         for (level, text) in page.console.drain(..) {
             done |= o.until_console.as_ref().is_some_and(|t| text.starts_with(t));

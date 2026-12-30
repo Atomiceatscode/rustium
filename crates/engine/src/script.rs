@@ -132,6 +132,11 @@ pub(crate) struct Scripts {
     running: bool,
     /// There is more to do right away.
     pub hurry: bool,
+    /// Modules that came when the page was about to be drawn. Reading them takes
+    /// long, so they wait for that.
+    late: VecDeque<(u32, Result<Payload, String>)>,
+    /// The page has been drawn since all of it is there.
+    pub seen: bool,
     /// The script that is being prepared comes from the parser.
     pub by_parser: bool,
     /// Scripts that `document.write` can write after.
@@ -151,6 +156,14 @@ pub(crate) struct Scripts {
 }
 
 impl Scripts {
+    /// Whether there are modules that waited for the page to be drawn.
+    pub fn has_late(&self) -> bool {
+        !self.late.is_empty()
+    }
+    /// Whether the parser is done, but not the scripts that wait for that.
+    pub fn is_parsed(&self) -> bool {
+        matches!(self.phase, Phase::Interactive)
+    }
     pub fn readiness(&self) -> &'static str {
         match self.phase {
             Phase::Loading => "loading",
@@ -167,6 +180,7 @@ impl Scripts {
         self.ordered.clear();
         self.eager.clear();
         self.imports.clear();
+        self.late.clear();
         self.hurry = false;
     }
     pub fn is_complete(&self) -> bool {
@@ -973,8 +987,28 @@ pub(crate) fn import_meta(vm: &mut Vm, id: u32, meta: ObjId) {
     vm.constant(meta, "resolve", f, rustium_js::heap::WEC);
 }
 
+/// How large a document is for which it pays to be drawn before its scripts run.
+const LARGE: usize = 500;
+
+/// Whether a page is parsed and has its styles, but was not drawn yet. Scripts
+/// that need not run before that let it go first.
+pub(crate) fn comes_first(core: &Core) -> bool {
+    let s = &core.js.scripts;
+    s.is_parsed() && !s.seen && !s.hidden && core.pending_sheets == 0 && core.worker.is_none() && core.doc.len() > LARGE && !core.transition.holds()
+}
+
 /// The answer to one of the numbered requests.
 pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
+    let first = comes_first(core(vm));
+    let s = &mut js(vm).scripts;
+    let module = matches!(s.wanted.get(id as usize), Some((Wanted::Module(_), ..)));
+    if module && (first || !s.late.is_empty()) {
+        s.late.push_back((id, result));
+        return;
+    }
+    take_in(vm, id, result);
+}
+fn take_in(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
     let core_ = core(vm);
     core_.promote(&Load::Script(id));
     core_.pending = core_.pending.saturating_sub(1);
@@ -1142,10 +1176,17 @@ pub(crate) fn advance(vm: &mut Vm) {
 }
 
 fn step(vm: &mut Vm) -> bool {
+    let first = comes_first(core(vm));
+    if !js(vm).scripts.late.is_empty() && !first {
+        if let Some((id, result)) = js(vm).scripts.late.pop_front() {
+            take_in(vm, id, result);
+            return true;
+        }
+    }
     if !core(vm).rules.links.is_empty() {
         crate::ahead::header(vm);
     }
-    if run_eager(vm) || js::markup::resume(vm) {
+    if !first && run_eager(vm) || js::markup::resume(vm) {
         return true;
     }
     if let Some(i) = js(vm).scripts.blocking {
@@ -1188,7 +1229,7 @@ fn step(vm: &mut Vm) -> bool {
         },
         Phase::Interactive => {
             if let Some(&i) = js(vm).scripts.deferred.front() {
-                if core(vm).pending_sheets > 0 || !is_ready(vm, i) {
+                if first || core(vm).pending_sheets > 0 || !is_ready(vm, i) {
                     return false;
                 }
                 js(vm).scripts.deferred.pop_front();

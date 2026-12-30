@@ -149,7 +149,7 @@ pub struct Vitals {
     /// When it may be looked at again.
     next_look: f64,
     painted: bool,
-    contentful: bool,
+    pub(crate) contentful: bool,
     largest: f64,
     /// Input or scrolling has ended the search for the largest thing.
     settled: bool,

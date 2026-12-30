@@ -1096,6 +1096,11 @@ impl Core {
     pub fn is_ready(&self) -> bool {
         self.pending_sheets == 0
     }
+    /// Whether nothing of the page has been shown yet, as style sheets are still
+    /// on their way. Working out what it looks like before then is wasted.
+    pub(crate) fn awaits_looks(&self) -> bool {
+        self.pending_sheets > 0 && !self.revealed && self.worker.is_none()
+    }
     pub fn is_idle(&self) -> bool {
         self.pending == 0 && self.background == 0
     }
