@@ -111,6 +111,22 @@ impl Registry {
             *s = Scope { object: Value::Undefined, realm: u32::MAX, global: s.global, names: HashMap::default(), ctors: HashMap::default() };
         }
     }
+    /// The elements that have something to react to.
+    pub fn each_waiting(&self, f: &mut dyn FnMut(NodeId)) {
+        let making = self.defs.iter().flat_map(|d| d.making.iter().flatten());
+        making.chain(self.queues.keys()).for_each(|&n| f(n));
+        self.faces.iter().for_each(|t| f(t.0));
+    }
+    /// Drops what is known about nodes that are gone.
+    pub fn forget_nodes(&mut self, gone: &dyn Fn(NodeId) -> bool) {
+        self.homes.retain(|n, _| !gone(*n));
+        self.elements.retain(|n, _| !gone(*n));
+        self.early.retain(|n| !gone(*n));
+        self.foreign_roots.retain(|n| !gone(*n));
+        if self.upgraded.iter().any(|n| gone(*n)) {
+            Rc::make_mut(&mut self.upgraded).retain(|n| !gone(*n));
+        }
+    }
     /// Whether anything is defined at all.
     pub fn is_used(&self) -> bool {
         !self.defs.is_empty() || !self.homes.is_empty()

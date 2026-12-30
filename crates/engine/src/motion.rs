@@ -176,6 +176,18 @@ impl Motion {
         self.last
     }
 
+    /// Drops what is known about nodes that are gone.
+    pub(crate) fn forget_nodes(&mut self, gone: &dyn Fn(NodeId) -> bool) {
+        self.by_target.retain(|t, _| !gone(t.0));
+        self.css.retain(|t, _| !gone(t.0));
+        self.transitions.retain(|t, _| !gone(t.0));
+        self.bases.retain(|t, _| !gone(t.0));
+        self.aims.retain(|t, _| !gone(t.0));
+        self.gone.retain(|n| !gone(*n));
+        self.moved.retain(|n| !gone(*n));
+        self.smil.retain(|n, _| !gone(*n));
+    }
+
     pub fn add_effect(&mut self, target: Option<Target>) -> u32 {
         let id = self.next();
         let e = Effect {

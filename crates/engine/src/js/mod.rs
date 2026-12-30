@@ -33,6 +33,7 @@ pub(crate) mod motion;
 pub(crate) mod node;
 mod streams;
 pub(crate) mod range;
+pub(crate) mod reclaim;
 mod stride;
 pub(crate) mod window;
 mod worker;
@@ -113,9 +114,16 @@ pub(crate) struct Js {
     pub attending: bool,
     pub protos: Vec<ObjId>,
     pub ctors: Vec<ObjId>,
-    pub wrappers: Vec<Option<ObjId>>,
+    pub wrappers: rustium_dom::by_node::ByNode<Option<ObjId>>,
+    /// How many nodes there have to be for the next look for lost ones, and,
+    /// during that, for each node whether it is in no document.
+    pub reclaim_at: usize,
+    pub alone: Vec<bool>,
     /// Objects that a property returns every time, by owner and purpose.
     pub same: HashMap<(u32, u8), ObjId>,
+    /// Lists of elements by name, by root and what is asked for. This doesn't
+    /// keep them.
+    pub lists: HashMap<(NodeId, u8, String), ObjId>,
     /// Nodes whose objects go with a realm that is no longer in use.
     pub faded: HashMap<u32, rustium_dom::quick::HashSet<NodeId>>,
     pub reflected: Vec<(&'static str, Reflect)>,
@@ -426,7 +434,7 @@ fn class_of(core: &Core, n: NodeId) -> u32 {
         }
         NodeData::Fragment => c::DOCUMENT_FRAGMENT,
         NodeData::Shadow(_) => c::SHADOW_ROOT,
-        NodeData::Doctype { .. } => c::DOCUMENT_TYPE,
+        NodeData::Doctype(_) => c::DOCUMENT_TYPE,
         NodeData::Text(_) if core.doc.cdata.contains(&n) => c::CDATA_SECTION,
         NodeData::Text(_) => c::TEXT,
         NodeData::Comment(_) => c::COMMENT,
@@ -443,7 +451,7 @@ fn class_of(core: &Core, n: NodeId) -> u32 {
 /// The object that stands for a node.
 pub(crate) fn wrap(vm: &mut Vm, n: NodeId) -> Value {
     let i = n.0 as usize;
-    if let Some(Some(o)) = js(vm).wrappers.get(i) {
+    if let Some(o) = js(vm).wrappers.get(i) {
         return Value::Obj(*o);
     }
     // It gets the prototypes of its document's realm.
@@ -463,11 +471,7 @@ pub(crate) fn wrap(vm: &mut Vm, n: NodeId) -> Value {
     Value::Obj(o)
 }
 pub(crate) fn set_wrapper(vm: &mut Vm, n: NodeId, o: ObjId) {
-    let w = &mut js(vm).wrappers;
-    if w.len() <= n.0 as usize {
-        w.resize(n.0 as usize + 1, None);
-    }
-    w[n.0 as usize] = Some(o);
+    js(vm).wrappers[n.0 as usize] = Some(o);
 }
 pub(crate) fn wrap_opt(vm: &mut Vm, n: Option<NodeId>) -> Value {
     n.map_or(Value::Null, |n| wrap(vm, n))
@@ -1400,14 +1404,14 @@ pub(crate) fn fade(vm: &mut Vm, realm: u32) {
     let protos: rustium_dom::quick::HashSet<ObjId> = js(vm).protos.iter().copied().collect();
     let core = core_ref(vm);
     let mut nodes = rustium_dom::quick::HashSet::default();
-    for (i, w) in core.js.wrappers.iter().enumerate() {
+    for (n, w) in core.js.wrappers.iter() {
         let mut o = *w;
         while let Some(p) = o {
             if !vm.heap.is_live(Value::Obj(p)) {
                 break;
             }
             if protos.contains(&p) {
-                nodes.insert(NodeId(i as u32));
+                nodes.insert(n);
                 break;
             }
             o = vm.proto_of(p);
@@ -1428,6 +1432,11 @@ fn swept(vm: &mut Vm, gone: &[u32]) {
     }
     frames::swept(vm, gone);
     gone.iter().for_each(|r| js(vm).custom.forget(*r));
+    if !js(vm).lists.is_empty() {
+        let mut lists = std::mem::take(&mut js(vm).lists);
+        lists.retain(|_, o| !matches!(vm.heap[*o].kind, Kind::Free));
+        js(vm).lists = lists;
+    }
     // Objects also go one by one while their realm is still in use.
     let core = core_ref(vm);
     let nodes = core.js.faded.values().flatten();
@@ -1445,13 +1454,19 @@ fn trace_core(core: &Core, out: &mut Vec<Value>) {
     core.frames.trace(out);
     let js = &core.js;
     out.extend(js.protos.iter().chain(&js.ctors).map(|&o| Value::Obj(o)));
-    if js.faded.is_empty() {
-        out.extend(js.wrappers.iter().flatten().map(|&o| Value::Obj(o)));
+    if !js.alone.is_empty() {
+        // Whether these stay is what the collector is to find out.
+        let stays = |n: u32| js.alone.get(n as usize) != Some(&true) && (js.faded.is_empty() || !is_faded(core, NodeId(n)));
+        out.extend(js.wrappers.iter().filter_map(|(n, w)| w.filter(|_| stays(n.0))).map(Value::Obj));
+        out.extend(js.same.iter().filter(|(k, _)| stays(k.0)).map(|(_, &o)| Value::Obj(o)));
+        out.extend(js.attributes.iter().filter(|(k, _)| stays(k.0)).map(|(_, &o)| Value::Obj(o)));
+    } else if js.faded.is_empty() {
+        out.extend(js.wrappers.iter().filter_map(|w| *w.1).map(Value::Obj));
         out.extend(js.same.values().map(|&o| Value::Obj(o)));
         out.extend(js.attributes.values().map(|&o| Value::Obj(o)));
     } else {
         let stays = |n: u32| !is_faded(core, NodeId(n));
-        out.extend(js.wrappers.iter().enumerate().filter_map(|(i, w)| w.filter(|_| stays(i as u32))).map(Value::Obj));
+        out.extend(js.wrappers.iter().filter_map(|(n, w)| w.filter(|_| stays(n.0))).map(Value::Obj));
         out.extend(js.same.iter().filter(|(k, _)| stays(k.0)).map(|(_, &o)| Value::Obj(o)));
         out.extend(js.attributes.iter().filter(|(k, _)| stays(k.0)).map(|(_, &o)| Value::Obj(o)));
     }

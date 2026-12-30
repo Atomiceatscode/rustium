@@ -102,6 +102,17 @@ impl HostData for EventData {
             }
         }
     }
+    fn needs(&self, f: &mut dyn FnMut(u32)) {
+        self.related.get().iter().chain(self.source.get().iter()).for_each(|n| f(n.0));
+        for s in self.path.borrow().iter() {
+            s.related.iter().for_each(|n| f(n.0));
+            for t in [Some(s.at), s.target].into_iter().flatten() {
+                if let Target::Node(n) = t {
+                    f(n.0);
+                }
+            }
+        }
+    }
 }
 
 impl EventData {
@@ -410,7 +421,7 @@ pub(super) fn target_of(vm: &mut Vm, v: Value) -> Res<Target> {
 /// The listeners of a target, if it has any.
 fn listeners(vm: &mut Vm, t: Target) -> Option<Rc<Listeners>> {
     let o = match t {
-        Target::Node(n) => (*js(vm).wrappers.get(n.0 as usize)?)?,
+        Target::Node(n) => (*js(vm).wrappers.get(n.0 as usize))?,
         Target::Window => vm.global,
         Target::Object(o) => o,
     };

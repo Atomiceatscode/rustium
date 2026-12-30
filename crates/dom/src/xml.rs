@@ -35,7 +35,8 @@ impl Document {
             NodeData::Document | NodeData::Fragment | NodeData::Shadow(_) => {
                 return self.children(id).iter().for_each(|&c| self.write_xml(c, outer, map, next, out));
             }
-            NodeData::Doctype { name, public_id, system_id } => {
+            NodeData::Doctype(d) => {
+                let crate::Doctype { name, public_id, system_id } = &**d;
                 let _ = write!(out, "<!DOCTYPE {name}");
                 let _ = match (public_id.is_empty(), system_id.is_empty()) {
                     (true, true) => Ok(()),

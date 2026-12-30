@@ -127,8 +127,8 @@ function unpack(list, keep = false) {
         if (raw()) hide(e, 'cause', get());
         return e;
       }
-      case ARRAY: { const a = add(new T.Array(raw())); for (let n = raw(); n--;) { const k = raw(), v = get(); if (k in a) a[k] = v; else Object.defineProperty(a, k, { value: v, writable: true, enumerable: true, configurable: true }); } return a; }
-      case OBJECT: { raw(); const o = add({}); for (let n = raw(); n--;) { const k = raw(), v = get(); if (k in o) Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true }); else o[k] = v; } return o; }
+      case ARRAY: { const a = add(new T.Array(raw())); for (let n = raw(); n--;) { const k = raw(); N.give(a, k, get()); } return a; }
+      case OBJECT: { raw(); const o = add({}); for (let n = raw(); n--;) { const k = raw(); N.give(o, k, get()); } return o; }
       case HOSTED: { const n = seen.push(null) - 1, name = raw(), c = copied.find((c) => c.name === name) ?? lateCopy(name); return seen[n] = c.read(get); }
     }
   };

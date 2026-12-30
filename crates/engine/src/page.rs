@@ -127,6 +127,7 @@ impl Page {
             js::tick(vm);
             js::frames::tick(vm);
             vm.release(mark);
+            js::reclaim::reclaim(vm);
             return;
         }
         let now = self.js.timers.now();

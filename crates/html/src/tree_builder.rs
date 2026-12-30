@@ -359,7 +359,7 @@ impl TreeBuilder {
         let Some(mark) = self.doc.find_mark(scope, &name, &used) else { return false };
         let Some(parent) = self.doc.parent(mark) else { return false };
         let target = |n: NodeId| match &self.doc.node(n).data {
-            NodeData::ProcessingInstruction { target, .. } => target.as_str(),
+            NodeData::ProcessingInstruction { target, .. } => target,
             _ => "",
         };
         let mut end = None;
@@ -708,7 +708,7 @@ impl TreeBuilder {
         }
         let data = match token {
             Token::Comment(c) => NodeData::Comment(c),
-            Token::ProcessingInstruction { target, data } => NodeData::ProcessingInstruction { target, data },
+            Token::ProcessingInstruction { target, data } => NodeData::ProcessingInstruction { target: target.into(), data },
             _ => unreachable!(),
         };
         let place = place.unwrap_or_else(|| self.appropriate_place(None));
@@ -856,11 +856,11 @@ impl TreeBuilder {
             }
             Token::Doctype(d) => {
                 self.doc.quirks = quirks::from_doctype(&d);
-                let node = self.doc.create(NodeData::Doctype {
+                let node = self.doc.create(NodeData::Doctype(Box::new(rustium_dom::Doctype {
                     name: d.name.unwrap_or_default(),
                     public_id: d.public_id.unwrap_or_default(),
                     system_id: d.system_id.unwrap_or_default(),
-                });
+                })));
                 self.doc.append(self.doc.page, node);
                 self.mode = Mode::BeforeHtml;
                 Done

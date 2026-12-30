@@ -304,6 +304,7 @@ pub(super) fn switched(vm: &mut Vm, from: u32) {
         swap(&mut old.js.custom, &mut new.js.custom);
         swap(&mut old.js.wrappers, &mut new.js.wrappers);
         swap(&mut old.js.same, &mut new.js.same);
+        swap(&mut old.js.lists, &mut new.js.lists);
         swap(&mut old.js.attributes, &mut new.js.attributes);
         swap(&mut old.js.faded, &mut new.js.faded);
         swap(&mut old.js.listened, &mut new.js.listened);
@@ -2249,6 +2250,12 @@ pub(crate) fn windows(vm: &Vm) -> Vec<u32> {
 fn open_realms(vm: &Vm) -> Vec<(u32, u32)> {
     let all = core_ref(vm).frames.contexts.iter().enumerate().skip(1);
     all.filter(|(_, c)| c.open).map(|(i, c)| (i as u32, c.realm)).collect()
+}
+/// Does something with the state of every realm that has one.
+pub(crate) fn every_core(vm: &mut Vm, mut f: impl FnMut(&mut Core)) {
+    f(core(vm));
+    let parked = vm.parked.iter_mut().filter_map(|r| r.host.as_mut()?.downcast_mut::<Core>());
+    parked.for_each(f);
 }
 /// Does something with every document but the page's.
 pub(crate) fn each(vm: &mut Vm, mut f: impl FnMut(&mut Vm)) {

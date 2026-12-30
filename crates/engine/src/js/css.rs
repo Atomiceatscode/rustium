@@ -26,6 +26,11 @@ impl HostData for Style {
             f(*v);
         }
     }
+    fn needs(&self, f: &mut dyn FnMut(u32)) {
+        if let Of::Inline(n, ..) | Of::Computed(n, ..) = &self.0 {
+            f(n.0);
+        }
+    }
 }
 
 /// The element whose styles an object has.

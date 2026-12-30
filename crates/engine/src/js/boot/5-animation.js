@@ -34,10 +34,12 @@ function schedule(a, s, kind, currentTime, timelineTime, at) {
   owed.push({ a, at, rank: a instanceof global.CSSTransition ? 0 : a instanceof global.CSSAnimation ? 1 : 2, id: s.id, event: () => new AnimationPlaybackEvent(kind, { currentTime, timelineTime }) });
   lively.add(a); N.anim('owed');
 }
+/** Does without an animation that nobody holds, once nothing more happens to it by itself. */
+const letGo = (a) => { if (a.playState !== 'running' && internals.get(a).ready.done && !owed.some((x) => x.a === a)) lively.delete(a); };
 const owed = [];
 function sendOwed() {
   const l = owed.splice(0).sort((x, y) => x.at === y.at ? x.a === y.a ? 0 : x.rank - y.rank || x.id - y.id : x.at - y.at);
-  for (const o of l) { N.fire(o.a, o.event()); if (o.a.playState !== 'running' && !owed.some((x) => x.a === o.a)) lively.delete(o.a); }
+  for (const o of l) { N.fire(o.a, o.event()); letGo(o.a); }
 }
 const frameEvents = [];
 /** Brings the promises up to date with what has happened. */
@@ -48,7 +50,7 @@ function settle() {
     const s = internals.get(a);
     switch (l[i + 1]) {
       case 'waiting': if (s.ready.done) s.ready.renew(); lively.add(a); break;
-      case 'ready': s.ready.resolve(); break;
+      case 'ready': s.ready.resolve(); letGo(a); break;
       case 'finished': queueMicrotask(() => finishNow(a, s)); break;
       case 'finish': finishNow(a, s); break;
       case 'unfinished': if (s.finished.done) s.finished.renew(); lively.add(a); break;

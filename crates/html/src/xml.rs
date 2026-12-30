@@ -238,7 +238,7 @@ impl<'a> Parser<'a> {
                 return Err("XML declaration allowed only at the start of the document".into());
             }
             let data = self.until("?>", "Processing instruction")?.trim_start_matches(is_space).to_string();
-            let n = self.doc.create(NodeData::ProcessingInstruction { target, data });
+            let n = self.doc.create(NodeData::ProcessingInstruction { target: target.into(), data });
             self.doc.append(self.parent(), n);
         } else if self.eat("<!DOCTYPE") {
             self.doctype()?;
@@ -443,7 +443,7 @@ impl<'a> Parser<'a> {
             self.space();
         }
         self.expect(">")?;
-        let n = self.doc.create(NodeData::Doctype { name, public_id, system_id });
+        let n = self.doc.create(NodeData::Doctype(Box::new(rustium_dom::Doctype { name, public_id, system_id })));
         self.doc.append(Document::ROOT, n);
         Ok(())
     }

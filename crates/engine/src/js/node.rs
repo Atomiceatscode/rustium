@@ -32,7 +32,7 @@ fn node_type(core: &Core, n: NodeId) -> u8 {
         NodeData::ProcessingInstruction { .. } => 7,
         NodeData::Comment(_) => 8,
         NodeData::Document => 9,
-        NodeData::Doctype { .. } => 10,
+        NodeData::Doctype(_) => 10,
         NodeData::Fragment | NodeData::Shadow(_) => 11,
     }
 }
@@ -42,10 +42,10 @@ fn node_name(core: &Core, n: NodeId) -> String {
         NodeData::Element(e) => tag_name(core, n, e),
         NodeData::Text(_) if core.doc.cdata.contains(&n) => "#cdata-section".into(),
         NodeData::Text(_) => "#text".into(),
-        NodeData::ProcessingInstruction { target, .. } => target.clone(),
+        NodeData::ProcessingInstruction { target, .. } => target.to_string(),
         NodeData::Comment(_) => "#comment".into(),
         NodeData::Document => "#document".into(),
-        NodeData::Doctype { name, .. } => name.clone(),
+        NodeData::Doctype(d) => d.name.clone(),
         NodeData::Fragment | NodeData::Shadow(_) => "#document-fragment".into(),
     }
 }
@@ -64,7 +64,7 @@ pub(super) fn char_data(core: &Core, n: NodeId) -> Option<&str> {
 
 fn text_content(core: &Core, n: NodeId) -> Option<String> {
     match &core.doc.node(n).data {
-        NodeData::Document | NodeData::Doctype { .. } => None,
+        NodeData::Document | NodeData::Doctype(_) => None,
         NodeData::Element(_) | NodeData::Fragment | NodeData::Shadow(_) => Some(core.doc.text_content(n)),
         _ => char_data(core, n).map(str::to_string),
     }
@@ -98,7 +98,7 @@ fn set_text_content(vm: &mut Vm, this: Value, args: Args) -> Res {
     let v = if arg(args, 0).is_nullish() { String::new() } else { text(vm, args, 0)? };
     match core(vm).doc.node(n).data {
         NodeData::Element(_) | NodeData::Fragment | NodeData::Shadow(_) => set_text(core(vm), n, &v),
-        NodeData::Document | NodeData::Doctype { .. } => {}
+        NodeData::Document | NodeData::Doctype(_) => {}
         _ => replace_data(core(vm), n, 0, u32::MAX, &v),
     }
     settle(vm);
@@ -675,10 +675,7 @@ fn same_node(core: &Core, a: NodeId, b: NodeId) -> bool {
                 && x.attrs.iter().all(|a| y.attrs.iter().any(|b| a.ns == b.ns && a.name == b.name && a.value == b.value))
         }
         (NodeData::Text(x), NodeData::Text(y)) | (NodeData::Comment(x), NodeData::Comment(y)) => x == y,
-        (
-            NodeData::Doctype { name, public_id, system_id },
-            NodeData::Doctype { name: n2, public_id: p2, system_id: s2 },
-        ) => name == n2 && public_id == p2 && system_id == s2,
+        (NodeData::Doctype(x), NodeData::Doctype(y)) => x == y,
         (
             NodeData::ProcessingInstruction { target, data },
             NodeData::ProcessingInstruction { target: t2, data: d2 },
@@ -1378,17 +1375,28 @@ fn by_tag(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = node(vm, this)?;
     let name = text(vm, args, 0)?;
     let lower = if is_html_doc(core(vm), n) { name.to_ascii_lowercase() } else { name.clone() };
-    Ok(Value::Obj(new_collection(vm, c::HTML_COLLECTION, Items::Tag(n, name, lower))))
+    Ok(kept_list(vm, c::HTML_COLLECTION, (n, 0, name.clone()), Items::Tag(n, name, lower)))
 }
 fn by_tag_ns(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = node(vm, this)?;
     let (ns, name) = (nullable_text(vm, args, 0)?, text(vm, args, 1)?);
-    Ok(Value::Obj(new_collection(vm, c::HTML_COLLECTION, Items::TagNs(n, ns, name))))
+    let key = format!("{} {name}", ns.as_deref().unwrap_or(""));
+    Ok(kept_list(vm, c::HTML_COLLECTION, (n, 1, key), Items::TagNs(n, ns, name)))
 }
 fn by_class(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = node(vm, this)?;
-    let names = text(vm, args, 0)?.split_ascii_whitespace().map(str::to_string).collect();
-    Ok(Value::Obj(new_collection(vm, c::HTML_COLLECTION, Items::Class(n, names))))
+    let names = text(vm, args, 0)?;
+    let list = names.split_ascii_whitespace().map(str::to_string).collect();
+    Ok(kept_list(vm, c::HTML_COLLECTION, (n, 2, names), Items::Class(n, list)))
+}
+/// A list that whoever asks for the same gets again, as long as somebody has it.
+fn kept_list(vm: &mut Vm, class: u32, key: (NodeId, u8, String), items: Items) -> Value {
+    if let Some(&o) = js(vm).lists.get(&key) {
+        return Value::Obj(o);
+    }
+    let o = new_collection(vm, class, items);
+    js(vm).lists.insert(key, o);
+    Value::Obj(o)
 }
 const BY_NAME: &[M] = &[
     M::Fn("getElementsByTagName", 1, by_tag),
@@ -1863,7 +1871,7 @@ const DOCUMENT: &[M] = &[
         let mime = core(vm).documents.get(&d).map_or("text/html".to_string(), |i| i.mime.clone());
         string(vm, mime)
     }),
-    M::Get("doctype", relative!(|c, d| c.doc.children(d).iter().copied().find(|&n| matches!(c.doc.node(n).data, NodeData::Doctype { .. })))),
+    M::Get("doctype", relative!(|c, d| c.doc.children(d).iter().copied().find(|&n| matches!(c.doc.node(n).data, NodeData::Doctype(_))))),
     M::Get("rootElement", relative!(|c, d| c.doc.children(d).iter().copied().find(|&n| c.doc.element(n).is_some()).filter(|&n| c.doc.element(n).is_some_and(|e| e.ns == Namespace::Svg && e.name == "svg")))),
     M::Get("documentElement", relative!(|c, d| c.doc.children(d).iter().copied().find(|&n| c.doc.element(n).is_some()))),
     M::Fn("createElement", 1, create_element),
@@ -1896,7 +1904,7 @@ const DOCUMENT: &[M] = &[
         if !rustium_dom::is_xml_name(&target) || data.contains("?>") {
             return Err(bad_name(vm, &target));
         }
-        create_node(vm, this, NodeData::ProcessingInstruction { target, data })
+        create_node(vm, this, NodeData::ProcessingInstruction { target: target.into(), data })
     }),
     M::Fn("createAttribute", 1, |vm, this, args| {
         let d = node(vm, this)?;
@@ -1962,7 +1970,7 @@ const DOCUMENT: &[M] = &[
     M::Fn("getElementsByName", 1, |vm, this, args| {
         let d = node(vm, this)?;
         let name = text(vm, args, 0)?;
-        Ok(Value::Obj(new_collection(vm, c::NODE_LIST, Items::Name(d, name))))
+        Ok(kept_list(vm, c::NODE_LIST, (d, 3, name.clone()), Items::Name(d, name)))
     }),
     M::GetSet(
         "dir",
@@ -2048,7 +2056,7 @@ macro_rules! doctype {
         |vm, this, _| {
             let n = node(vm, this)?;
             let s = match &core(vm).doc.node(n).data {
-                NodeData::Doctype { $part, .. } => $part.clone(),
+                NodeData::Doctype(d) => d.$part.clone(),
                 _ => return Err(illegal(vm)),
             };
             string(vm, s)
@@ -2063,7 +2071,7 @@ const IMPLEMENTATION: &[M] = &[
         if name.contains(|c: char| c.is_ascii_whitespace() || matches!(c, '\0' | '>')) {
             return Err(bad_name(vm, &name));
         }
-        let n = core(vm).doc.create(NodeData::Doctype { name, public_id, system_id });
+        let n = core(vm).doc.create(NodeData::Doctype(Box::new(rustium_dom::Doctype { name, public_id, system_id })));
         own(core(vm), n, d);
         Ok(wrap(vm, n))
     }),

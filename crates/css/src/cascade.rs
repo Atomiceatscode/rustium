@@ -19,6 +19,7 @@ use crate::style::*;
 use crate::tokenizer::Token;
 use crate::values::FontUnits;
 use crate::Color;
+use rustium_dom::by_node::ByNode;
 use rustium_dom::{Document, Namespace, NodeId, BASE_PICKER, BASE_SELECT};
 use std::cell::{OnceCell, RefCell};
 use rustium_dom::quick::HashMap;
@@ -277,13 +278,13 @@ impl Pseudos {
 /// The styles at some moment, for finding out which have changed since.
 #[derive(Default)]
 pub struct Noted {
-    own: Vec<Option<Rc<ComputedStyle>>>,
+    own: ByNode<Option<Rc<ComputedStyle>>>,
     pseudo: QuickMap<(NodeId, PseudoElement), Rc<ComputedStyle>>,
 }
 
 #[derive(Default)]
 pub struct StyleTree {
-    pub(crate) styles: Vec<Option<Rc<ComputedStyle>>>,
+    pub(crate) styles: ByNode<Option<Rc<ComputedStyle>>>,
     pub(crate) pseudo: Pseudos,
     /// The `overflow` of the viewport.
     pub overflow: (Overflow, Overflow),
@@ -313,7 +314,7 @@ impl StyleTree {
     }
     /// The styles of elements.
     pub fn elements(&self) -> impl Iterator<Item = (NodeId, &Rc<ComputedStyle>)> {
-        self.styles.iter().enumerate().filter_map(|(i, s)| Some((NodeId(i as u32), s.as_ref()?)))
+        self.styles.iter().filter_map(|(n, s)| Some((n, s.as_ref()?)))
     }
     pub fn note(&self) -> Noted {
         Noted { own: self.styles.clone(), pseudo: self.pseudo.all.clone() }
@@ -323,14 +324,7 @@ impl StyleTree {
     pub fn changes(&self, old: &mut Noted) -> Vec<NodeId> {
         let mut out = Vec::new();
         let at = |o: &Option<Rc<ComputedStyle>>| o.as_ref().map_or(std::ptr::null(), Rc::as_ptr);
-        old.own.resize(self.styles.len().max(old.own.len()), None);
-        for (i, o) in old.own.iter_mut().enumerate() {
-            let new = self.styles.get(i).unwrap_or(&None);
-            if at(o) != at(new) {
-                o.clone_from(new);
-                out.push(NodeId(i as u32));
-            }
-        }
+        old.own.follow(&self.styles, |a, b| at(a) == at(b), |n| out.push(n));
         let mut found = 0;
         for (k, s) in &self.pseudo.all {
             match old.pseudo.get_mut(k) {
@@ -373,16 +367,15 @@ impl StyleTree {
             self.given.extend(given.map(|g| (n, s, g)));
         }
     }
-    pub(crate) fn grow(&mut self, n: usize) {
-        if self.styles.len() < n {
-            self.styles.resize(n, None);
-        }
+    /// Lets go of room that nothing needs any more.
+    pub fn tidy(&mut self) {
+        self.styles.tidy();
     }
     /// Drops the styles of a node and all in it.
     pub(crate) fn forget(&mut self, doc: &Document, n: NodeId) {
         let mut stack = vec![n];
         while let Some(n) = stack.pop() {
-            if let Some(Some(_)) = self.styles.get(n.0 as usize) {
+            if self.styles.get(n.0 as usize).is_some() {
                 self.styles[n.0 as usize] = None;
                 self.uses.remove(&n);
                 if !self.pseudo.is_empty() {
@@ -478,7 +471,7 @@ impl StyleTree {
     }
 
     pub fn get(&self, n: NodeId) -> Option<&Rc<ComputedStyle>> {
-        self.styles.get(n.0 as usize)?.as_ref()
+        self.styles.get(n.0 as usize).as_ref()
     }
     /// The style of an element as scripts see it.
     pub fn computed(&self, n: NodeId) -> Option<&Rc<ComputedStyle>> {
@@ -1240,7 +1233,6 @@ impl Stylist {
         self.begin();
         self.moving.borrow_mut().clear();
         let mut tree = StyleTree {
-            styles: vec![None; doc.len()],
             counters: self.counters.clone(),
             ..Default::default()
         };
@@ -1338,7 +1330,9 @@ impl Stylist {
                 }
                 s.display = if s.display == Display::Contents { Display::Block } else { s.display.blockified() };
             }
-            if style.display != style.display.blockified() && doc.is_html(n, "legend") {
+            // Ruby only becomes a block where it is laid out.
+            let ruby = matches!(style.display, Display::Ruby | Display::RubyText);
+            if style.display != style.display.blockified() && !ruby && doc.is_html(n, "legend") {
                 let s = Rc::make_mut(&mut style);
                 s.display = s.display.blockified();
             }
@@ -1677,7 +1671,6 @@ impl Stylist {
         const PARTS: [PseudoElement; 18] = PseudoElement::STYLED;
         let Some(root) = doc.document_element() else { return Change::All };
         // Scripts have made elements that are not in the page yet.
-        tree.grow(doc.len());
         if elements.iter().any(|&n| tree.own.iter().any(|o| o.0 == n)) {
             return Change::All;
         }
@@ -1693,7 +1686,7 @@ impl Stylist {
         let mut all = Vec::new();
         let mut flipped = Vec::new();
         while let Some(n) = stack.pop() {
-            let Some(old) = tree.styles.get(n.0 as usize).cloned().flatten() else {
+            let Some(old) = tree.styles.get(n.0 as usize).clone() else {
                 // Copies of what is not shown can be.
                 layout |= !tree.uses.is_empty();
                 continue;
@@ -1739,7 +1732,7 @@ impl Stylist {
         }
         if !layout {
             let mut users: QuickMap<usize, u32> = all.iter().map(|(o, _)| (Rc::as_ptr(o) as usize, 0)).collect();
-            for s in tree.styles.iter().flatten().chain(tree.pseudo.values()) {
+            for s in tree.styles.iter().filter_map(|s| s.1.as_ref()).chain(tree.pseudo.values()) {
                 if let Some(n) = users.get_mut(&(Rc::as_ptr(s) as usize)) {
                     *n += 1;
                 }

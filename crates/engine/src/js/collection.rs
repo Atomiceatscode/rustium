@@ -31,7 +31,15 @@ pub(crate) struct Collection {
     /// The nodes as of a version of the document.
     cache: RefCell<(u64, Rc<[NodeId]>)>,
 }
-impl HostData for Collection {}
+impl HostData for Collection {
+    fn needs(&self, f: &mut dyn FnMut(u32)) {
+        match &self.items {
+            Items::Children(n) | Items::Elements(n) | Items::Tag(n, ..) | Items::TagNs(n, ..) | Items::Class(n, _) | Items::Name(n, _)
+            | Items::Where(n, _) | Items::Listed(n, _) => f(n.0),
+            Items::Fixed(l) => l.iter().for_each(|n| f(n.0)),
+        }
+    }
+}
 
 impl Collection {
     pub fn list(&self, core: &Core) -> Rc<[NodeId]> {
@@ -104,7 +112,11 @@ struct Tokens {
     node: NodeId,
     attribute: &'static str,
 }
-impl HostData for Tokens {}
+impl HostData for Tokens {
+    fn needs(&self, f: &mut dyn FnMut(u32)) {
+        f(self.node.0);
+    }
+}
 
 pub(crate) fn token_list(vm: &mut Vm, node: NodeId, attribute: &'static str, purpose: u8) -> Value {
     same(vm, node, purpose, |vm| new_exotic(vm, c::DOM_TOKEN_LIST, 0, Some(Rc::new(Tokens { node, attribute }))))
@@ -242,7 +254,11 @@ pub(crate) struct AttrData {
     pub name: Attribute,
     pub value: RefCell<String>,
 }
-impl HostData for AttrData {}
+impl HostData for AttrData {
+    fn needs(&self, f: &mut dyn FnMut(u32)) {
+        self.owner.get().iter().for_each(|n| f(n.0));
+    }
+}
 /// What an object is about if it is an attribute.
 pub(crate) fn attr_of(vm: &mut Vm, v: Value) -> Option<Rc<AttrData>> {
     host_object(vm, v).filter(|h| h.class == c::ATTR)?;
@@ -342,7 +358,11 @@ pub(crate) fn attach_attr(vm: &mut Vm, n: NodeId, v: Value) -> Res {
 }
 
 struct Of(NodeId);
-impl HostData for Of {}
+impl HostData for Of {
+    fn needs(&self, f: &mut dyn FnMut(u32)) {
+        f(self.0 .0);
+    }
+}
 
 pub(crate) fn attributes(vm: &mut Vm, n: NodeId) -> Value {
     same(vm, n, 1, |vm| new_exotic(vm, c::NAMED_NODE_MAP, 0, Some(Rc::new(Of(n)))))

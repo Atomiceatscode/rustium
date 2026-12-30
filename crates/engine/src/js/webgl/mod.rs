@@ -297,6 +297,9 @@ impl canvas::Draws for Gl {
     }
 }
 impl HostData for Gl {
+    fn needs(&self, f: &mut dyn FnMut(u32)) {
+        self.node.iter().for_each(|n| f(n.0));
+    }
     fn trace(&self, f: &mut dyn FnMut(Value)) {
         let s = self.st.borrow();
         let mut all = |h: &Held| {

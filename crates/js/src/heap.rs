@@ -1024,6 +1024,25 @@ pub struct Helper {
 pub trait HostData: std::any::Any {
     /// Calls `f` with each value the object keeps alive.
     fn trace(&self, _f: &mut dyn FnMut(Value)) {}
+    /// Calls `f` with the number of each thing of the embedder that it needs
+    /// (see [`Kin`]).
+    fn needs(&self, _f: &mut dyn FnMut(u32)) {}
+}
+
+/// Objects that stand for things of the embedder which belong together, such
+/// as the nodes of a tree: as long as one of them is in use, all have to stay.
+#[derive(Default)]
+pub struct Kin {
+    pub groups: Vec<KinGroup>,
+    /// The group of each thing, by number, or `u32::MAX`.
+    pub group_of: Vec<u32>,
+}
+#[derive(Default)]
+pub struct KinGroup {
+    pub members: Vec<ObjId>,
+    /// Groups that stay along with this one.
+    pub leads: Vec<u32>,
+    pub kept: bool,
 }
 
 /// An object of the embedder: a type, and an identity or data that only the
@@ -1249,9 +1268,14 @@ struct Marks {
     restless: Vec<ObjId>,
     /// Strings that were found and may consist of others.
     strings: Vec<StrId>,
+    /// What objects of the embedder need. Only noted if there are `kin`.
+    needs: Option<Vec<u32>>,
 }
 
 pub struct Heap {
+    /// Set for a collection of everything that is to find out which are in
+    /// use. The embedder must not give their members as roots.
+    pub kin: Option<Kin>,
     pub objs: Vec<Object>,
     free_objs: Places,
     pub(crate) strs: Vec<StrCell>,
@@ -1335,6 +1359,7 @@ impl Heap {
 impl Default for Heap {
     fn default() -> Self {
         let mut h = Heap {
+            kin: None,
             objs: Vec::new(),
             free_objs: Places::default(),
             strs: Vec::new(),
@@ -1758,6 +1783,8 @@ impl Heap {
         if self.watched {
             m.from = vec![u32::MAX; self.objs.len()];
         }
+        let mut kin = self.kin.take();
+        m.needs = kin.is_some().then(Vec::new);
         let mut gray = Vec::new();
         let touched = std::mem::take(&mut self.touched);
         let touched_envs = std::mem::take(&mut self.touched_envs);
@@ -1782,12 +1809,17 @@ impl Heap {
         loop {
             self.revive(retired, &mut m, &mut gray);
             self.weak_maps(&mut m, &mut gray);
-            if !self.revive(retired, &mut m, &mut gray) {
+            let kept = self.keep_kin(&mut kin, &mut m, &mut gray);
+            if !self.revive(retired, &mut m, &mut gray) && !kept {
                 break;
             }
         }
         let finalized = self.weak_references(&mut m, &mut gray);
+        while self.keep_kin(&mut kin, &mut m, &mut gray) {}
         self.revive(retired, &mut m, &mut gray);
+        while self.keep_kin(&mut kin, &mut m, &mut gray) {}
+        self.kin = kin;
+        m.needs = None;
         self.trace_strings(&mut m);
         for o in touched {
             self.objs[o.i()].old = m.objs[o.i()];
@@ -2111,6 +2143,9 @@ impl Heap {
             Kind::Platform(HostObject { data: Some(d), .. }) | Kind::Host(HostObject { data: Some(d), .. }) => {
                 d.trace(&mut one);
                 m.restless.push(id);
+                if let Some(l) = &mut m.needs {
+                    d.needs(&mut |n| l.push(n));
+                }
             }
             Kind::WeakMap(_) | Kind::WeakSet(_) | Kind::WeakRef(_) => m.weak.push(id),
             Kind::TypedArray(t) | Kind::DataView(t) => one(Value::Obj(t.buffer)),
@@ -2143,6 +2178,41 @@ impl Heap {
     }
 
     /// Values of weak maps live as long as their keys do.
+    /// Marks the members of the groups that turned out to be in use. Returns
+    /// whether there were any.
+    fn keep_kin(&self, kin: &mut Option<Kin>, m: &mut Marks, gray: &mut Vec<ObjId>) -> bool {
+        let Some(kin) = kin else { return false };
+        for n in m.needs.as_mut().map(std::mem::take).unwrap_or_default() {
+            if let Some(g) = kin.group_of.get(n as usize).and_then(|&g| kin.groups.get_mut(g as usize)) {
+                g.kept = true;
+            }
+        }
+        let mut todo = Vec::new();
+        for (i, g) in kin.groups.iter().enumerate() {
+            // The members of those that are done are gone from the list.
+            if (g.kept && !(g.members.is_empty() && g.leads.is_empty())) || g.members.iter().any(|o| m.objs[o.i()]) {
+                todo.push(i);
+            }
+        }
+        if todo.is_empty() {
+            return false;
+        }
+        while let Some(i) = todo.pop() {
+            let g = &mut kin.groups[i];
+            g.kept = true;
+            for o in std::mem::take(&mut g.members) {
+                self.mark(Value::Obj(o), m, gray);
+            }
+            for l in std::mem::take(&mut g.leads) {
+                if !kin.groups[l as usize].kept {
+                    todo.push(l as usize);
+                }
+            }
+        }
+        self.trace(m, gray);
+        true
+    }
+
     fn weak_maps(&mut self, m: &mut Marks, gray: &mut Vec<ObjId>) {
         loop {
             let mut changed = false;

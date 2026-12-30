@@ -11,9 +11,17 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 
 struct RangeData(Rc<LiveRange>);
-impl HostData for RangeData {}
+impl HostData for RangeData {
+    fn needs(&self, f: &mut dyn FnMut(u32)) {
+        [self.0.start.get(), self.0.end.get()].iter().for_each(|p| f(p.0 .0));
+    }
+}
 struct StaticData(Place, Place);
-impl HostData for StaticData {}
+impl HostData for StaticData {
+    fn needs(&self, f: &mut dyn FnMut(u32)) {
+        [self.0, self.1].iter().for_each(|p| f(p.0 .0));
+    }
+}
 
 /// Compares two places in tree order, if they are in the same tree.
 pub(crate) fn compare(doc: &Document, a: Place, b: Place) -> Option<Ordering> {
@@ -66,7 +74,7 @@ fn ends(vm: &mut Vm, v: Value) -> Res<(Place, Place)> {
 fn place(vm: &mut Vm, args: &[Value], i: usize) -> Res<Place> {
     let n = node_arg(vm, args, i)?;
     let offset = vm.to_uint32(arg(args, i + 1))?;
-    if matches!(core(vm).doc.node(n).data, NodeData::Doctype { .. }) {
+    if matches!(core(vm).doc.node(n).data, NodeData::Doctype(_)) {
         return Err(failed(vm, "InvalidNodeTypeError", "The node provided is of an invalid type."));
     }
     if offset > length(core(vm), n) {
@@ -255,7 +263,7 @@ fn check_doctype(vm: &mut Vm, s: Place, e: Place) -> Res<()> {
     let doc = &core(vm).doc;
     let top = common(doc, s.0, e.0);
     if matches!(doc.node(top).data, NodeData::Document) {
-        let is_type = |&n: &NodeId| matches!(doc.node(n).data, NodeData::Doctype { .. });
+        let is_type = |&n: &NodeId| matches!(doc.node(n).data, NodeData::Doctype(_));
         if doc.children(top).iter().any(|n| is_type(n) && holds(doc, s, e, *n)) {
             return Err(failed(vm, "HierarchyRequestError", "A doctype cannot be taken out."));
         }
@@ -637,10 +645,18 @@ impl HostData for Iterator_ {
     fn trace(&self, f: &mut dyn FnMut(Value)) {
         f(self.shown.filter);
     }
+    fn needs(&self, f: &mut dyn FnMut(u32)) {
+        f(self.at.root.0);
+        f(self.at.node.get().0);
+    }
 }
 impl HostData for Walker {
     fn trace(&self, f: &mut dyn FnMut(Value)) {
         f(self.shown.filter);
+    }
+    fn needs(&self, f: &mut dyn FnMut(u32)) {
+        f(self.root.0);
+        f(self.at.get().0);
     }
 }
 
@@ -669,7 +685,7 @@ impl Shown {
             NodeData::ProcessingInstruction { .. } => 7,
             NodeData::Comment(_) => 8,
             NodeData::Document => 9,
-            NodeData::Doctype { .. } => 10,
+            NodeData::Doctype(_) => 10,
             NodeData::Fragment | NodeData::Shadow(_) => 11,
         };
         if self.what & (1 << (kind - 1)) == 0 {
@@ -907,7 +923,7 @@ pub(super) const DEFS: &[Def] = &[
                 let v = member(vm, arg(args, 0), n)?;
                 let o = member(vm, arg(args, 0), o)?;
                 let of = if super::collection::attr_of(vm, v).is_some() { None } else { Some(node_arg(vm, &[v], 0)?) };
-                let Some(n) = of.filter(|&n| !matches!(core(vm).doc.node(n).data, NodeData::Doctype { .. })) else {
+                let Some(n) = of.filter(|&n| !matches!(core(vm).doc.node(n).data, NodeData::Doctype(_))) else {
                     return Err(super::failed(vm, "InvalidNodeTypeError", "Neither a doctype nor an attribute can be a boundary point."));
                 };
                 *e = (n, vm.to_uint32(o)?);
@@ -1060,7 +1076,7 @@ pub(super) const DEFS: &[Def] = &[
                 if of(s.0) != of(e.0) {
                     return Err(failed(vm, "InvalidStateError", "The Range has partially selected a non-Text node."));
                 }
-                if matches!(doc.node(n).data, NodeData::Document | NodeData::Doctype { .. } | NodeData::Fragment | NodeData::Shadow(_)) {
+                if matches!(doc.node(n).data, NodeData::Document | NodeData::Doctype(_) | NodeData::Fragment | NodeData::Shadow(_)) {
                     return Err(failed(vm, "InvalidNodeTypeError", "The node provided is of an invalid type."));
                 }
                 let f = take_contents(vm, this)?;
@@ -1227,7 +1243,7 @@ pub(super) const DEFS: &[Def] = &[
             }),
             M::Fn("selectAllChildren", 1, |vm, _, args| {
                 let n = node_arg(vm, args, 0)?;
-                if matches!(core(vm).doc.node(n).data, NodeData::Doctype { .. }) {
+                if matches!(core(vm).doc.node(n).data, NodeData::Doctype(_)) {
                     return Err(failed(vm, "InvalidNodeTypeError", "The node provided is of an invalid type."));
                 }
                 let len = core(vm).doc.children(n).len() as u32;

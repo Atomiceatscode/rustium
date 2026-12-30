@@ -6,6 +6,7 @@ use crate::again::{is_same, Derived};
 use crate::anchor;
 use crate::boxes::*;
 use crate::*;
+use rustium_dom::by_node::ByNode;
 use rustium_dom::NodeData;
 
 const NONE: u32 = u32::MAX;
@@ -16,7 +17,7 @@ pub(crate) struct Links {
     /// The box that each one is in.
     up: Vec<u32>,
     /// The box of each element that has just one.
-    at: Vec<u32>,
+    at: ByNode<u32>,
     /// The layout that each box was new in or had other contents than before.
     stale: Vec<u32>,
     pub now: u32,
@@ -38,7 +39,7 @@ impl Links {
             return None;
         }
         let n = tree.all().count();
-        let mut l = Links { up: vec![NONE; n], at: vec![NONE; doc.len()], stale: vec![0; n], now: 1, odd: Vec::new(), dead: 0 };
+        let mut l = Links { up: vec![NONE; n], at: ByNode::new(NONE), stale: vec![0; n], now: 1, odd: Vec::new(), dead: 0 };
         for (i, b) in tree.all().enumerate() {
             if b.style.text.rtl || b.style.is_vertical() || b.first_line.is_some() {
                 return None;
@@ -55,9 +56,6 @@ impl Links {
             self.odd.push(BoxId(i));
         }
         if let (Some(n), None, false) = (b.node, b.of, matches!(b.kind, BoxKind::Text(_))) {
-            if self.at.len() <= n.0 as usize {
-                self.at.resize(n.0 as usize + 1, NONE);
-            }
             let at = &mut self.at[n.0 as usize];
             // The highest number stands for several.
             *at = if *at == NONE { i } else { NONE - 1 };
@@ -65,7 +63,7 @@ impl Links {
     }
     /// The box of an element, or `Err` if there are several.
     fn of(&self, n: NodeId) -> Result<Option<BoxId>, ()> {
-        match self.at.get(n.0 as usize).copied().unwrap_or(NONE) {
+        match *self.at.get(n.0 as usize) {
             NONE => Ok(None),
             i if i == NONE - 1 => Err(()),
             i => Ok(Some(BoxId(i))),

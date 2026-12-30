@@ -30,6 +30,13 @@ pub(crate) struct Streams {
     sieves: HashMap<String, Rc<Sieve>>,
 }
 
+impl Streams {
+    /// Whether nothing is being written to.
+    pub(super) fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+}
+
 /// The configuration that a string describes.
 pub(super) fn sieve(core: &mut Core, key: &str) -> Rc<Sieve> {
     let l = &mut core.js.streams.sieves;

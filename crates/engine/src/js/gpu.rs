@@ -109,7 +109,11 @@ impl Draws for Screen {
 }
 /// The object behind a canvas: the class is that of its surface.
 struct ScreenData(Rc<Screen>);
-impl HostData for ScreenData {}
+impl HostData for ScreenData {
+    fn needs(&self, f: &mut dyn FnMut(u32)) {
+        self.0.node.iter().for_each(|n| f(n.0));
+    }
+}
 
 fn gpu(vm: &mut Vm) -> Res<&mut rustium_gpu::Gpu> {
     if core(vm).gpu.0.is_none() {

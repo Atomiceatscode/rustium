@@ -432,6 +432,61 @@ fn decode_picture(bytes: &[u8]) -> Option<Bitmap> {
     }
     Some(b)
 }
+/// The picture in a file, or as much of it as there is if it ends too early or
+/// has a mistake in it. The rest is clear then.
+fn decode_all(decoder: impl image::ImageDecoder, bytes: &[u8]) -> Option<image::DynamicImage> {
+    use image::{ColorType, DynamicImage as D, ImageBuffer as B};
+    let ((w, h), kind) = (decoder.dimensions(), decoder.color_type());
+    let mut data = vec![0u8; usize::try_from(decoder.total_bytes()).ok()?];
+    let whole = decoder.read_image(&mut data).is_ok();
+    let begun = match bytes {
+        [b'G', b'I', b'F', ..] => has_gif_picture(bytes),
+        [0x89, b'P', b'N', b'G', ..] | [0xff, 0xd8, ..] => true,
+        _ => false,
+    };
+    if !whole && !begun {
+        return None;
+    }
+    // The rows that are not there. Black ones just before them can't be told apart.
+    let rows = if whole || bytes[0] != 0x89 { h } else {
+        let row = (data.len() / h.max(1) as usize).max(1);
+        data.iter().rposition(|&b| b != 0).map_or(0, |i| (i / row + 1) as u32)
+    };
+    let wide = |d: &[u8]| d.as_chunks::<2>().0.iter().map(|b| u16::from_ne_bytes(*b)).collect::<Vec<_>>();
+    let all = match kind {
+        ColorType::L8 => D::ImageLuma8(B::from_raw(w, h, data)?),
+        ColorType::La8 => D::ImageLumaA8(B::from_raw(w, h, data)?),
+        ColorType::Rgb8 => D::ImageRgb8(B::from_raw(w, h, data)?),
+        ColorType::Rgba8 => D::ImageRgba8(B::from_raw(w, h, data)?),
+        ColorType::L16 => D::ImageLuma16(B::from_raw(w, h, wide(&data))?),
+        ColorType::La16 => D::ImageLumaA16(B::from_raw(w, h, wide(&data))?),
+        ColorType::Rgb16 => D::ImageRgb16(B::from_raw(w, h, wide(&data))?),
+        ColorType::Rgba16 => D::ImageRgba16(B::from_raw(w, h, wide(&data))?),
+        _ => return None,
+    };
+    if rows == h {
+        return Some(all);
+    }
+    let mut all = all.into_rgba8();
+    all.enumerate_rows_mut().skip(rows as usize).flat_map(|r| r.1).for_each(|p| p.2 .0 = [0; 4]);
+    Some(D::ImageRgba8(all))
+}
+/// Whether a GIF file gets as far as its first picture.
+fn has_gif_picture(b: &[u8]) -> bool {
+    let table = |flags: u8| if flags & 0x80 != 0 { 6usize << (flags & 7) } else { 0 };
+    let Some(&flags) = b.get(10) else { return false };
+    let mut at = 13 + table(flags);
+    while b.get(at) == Some(&0x21) {
+        at += 2;
+        while let Some(&n) = b.get(at) {
+            at += n as usize + 1;
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    b.get(at) == Some(&0x2c) && b.len() >= at + 10
+}
 type Decoded = (image::RgbaImage, Option<image::metadata::Orientation>, Vec<u8>, (f32, f32), bool);
 /// The pixels of a file, how they were turned, its notes, and its size before
 /// it was turned. The last tells whether it has more colours than sRGB.
@@ -464,7 +519,7 @@ fn decode_rgba(bytes: &[u8], space: Space) -> Option<Decoded> {
     let known = profile.is_some() || printed.is_some();
     let mut img = match printed {
         Some(img) => image::DynamicImage::ImageRgba8(img),
-        None => image::DynamicImage::from_decoder(decoder).ok()?,
+        None => decode_all(decoder, bytes)?,
     };
     let size = (img.width() as f32, img.height() as f32);
     if let Some(o) = orientation {

@@ -248,7 +248,7 @@ impl StyleTree {
 
     /// The styles for layout, if there is any `zoom`.
     pub fn zoomed(&self, doc: &Document) -> Option<StyleTree> {
-        let mut all = self.styles.iter().flatten().chain(self.pseudo.values());
+        let mut all = self.elements().map(|e| e.1).chain(self.pseudo.values());
         if !all.any(|s| s.own_zoom() != 1.0) {
             return None;
         }

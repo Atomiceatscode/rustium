@@ -266,7 +266,7 @@ impl Core {
     pub(crate) fn refresh_validity(&mut self) {
         let mut new: HashMap<NodeId, u32> = HashMap::default();
         let (mut groups, mut bad) = (Vec::new(), HashSet::default());
-        for n in self.doc.elements() {
+        for n in self.doc.elements().collect::<Vec<_>>() {
             let Some(e) = self.doc.element(n) else { continue };
             match e.name.as_str() {
                 "input" | "select" | "textarea" | "button" if e.ns == Namespace::Html => {}

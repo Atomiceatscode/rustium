@@ -108,6 +108,9 @@ impl HostData for Surface {
         }
         self.styles.borrow().iter().flatten().for_each(|v| f(*v));
     }
+    fn needs(&self, f: &mut dyn FnMut(u32)) {
+        self.node.iter().for_each(|n| f(n.0));
+    }
 }
 struct GradientData(Rc<Gradient>);
 impl HostData for GradientData {}

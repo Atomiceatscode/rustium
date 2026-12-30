@@ -597,6 +597,11 @@ impl Vm {
         self.heap.temps.truncate(mark);
     }
 
+    /// Whether some function has not returned yet.
+    pub fn is_running(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
     /// Keeps a value alive until the handle is dropped.
     pub fn new_handle(&mut self, v: Value) -> u32 {
         match self.free_handles.pop() {

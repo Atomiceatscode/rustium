@@ -60,7 +60,8 @@ fn dump(doc: &Document, id: NodeId, depth: usize, out: &mut String) {
     let pad = "  ".repeat(depth);
     match &doc.node(id).data {
         NodeData::Document | NodeData::Fragment | NodeData::Shadow(_) => {}
-        NodeData::Doctype { name, public_id, system_id } => {
+        NodeData::Doctype(d) => {
+            let rustium_dom::Doctype { name, public_id, system_id } = &**d;
             let _ = if public_id.is_empty() && system_id.is_empty() {
                 writeln!(out, "| {pad}<!DOCTYPE {name}>")
             } else {

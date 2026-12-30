@@ -483,7 +483,7 @@ impl StyleTree {
             _ => same = false,
         };
         for &n in looked {
-            one(n, before.styles.get(n.0 as usize).and_then(|s| s.as_ref()), self.styles.get_mut(n.0 as usize).and_then(|s| s.as_mut()));
+            one(n, before.get(n), if self.get(n).is_some() { self.styles[n.0 as usize].as_mut() } else { None });
             for p in PseudoElement::STYLED {
                 one(n, before.pseudo.get(&(n, p)), self.pseudo.get_mut(&(n, p)));
             }
@@ -498,7 +498,7 @@ impl StyleTree {
             for (o, _) in &pairs {
                 *users.entry(Rc::as_ptr(o) as usize).or_default() -= 1;
             }
-            for s in before.styles.iter().flatten().chain(before.pseudo.values()) {
+            for s in before.elements().map(|e| e.1).chain(before.pseudo.values()) {
                 if let Some(n) = users.get_mut(&(Rc::as_ptr(s) as usize)) {
                     *n += 1;
                 }
@@ -662,7 +662,6 @@ impl Stylist {
         self.begin();
         self.forget_moving();
         tree.take_back();
-        tree.grow(doc.len());
         for &r in &touched.removed {
             if doc.composed_root(r) != doc.page {
                 tree.forget(doc, r);

@@ -3,7 +3,10 @@
 //! Nodes are addressed by [`NodeId`] and never freed while the document lives,
 //! so ids stay valid after a node has been detached.
 
+use nodes::Nodes;
 pub mod quick;
+pub mod by_node;
+mod nodes;
 mod xml;
 
 use std::cell::{Cell, RefCell};
@@ -298,12 +301,19 @@ pub struct Shadow {
 pub enum NodeData {
     Document,
     Fragment,
-    Shadow(Shadow),
-    Doctype { name: String, public_id: String, system_id: String },
-    Element(Element),
+    Shadow(Box<Shadow>),
+    Doctype(Box<Doctype>),
+    Element(Box<Element>),
     Text(String),
     Comment(String),
-    ProcessingInstruction { target: String, data: String },
+    ProcessingInstruction { target: Box<str>, data: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Doctype {
+    pub name: String,
+    pub public_id: String,
+    pub system_id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -354,7 +364,7 @@ struct Log {
 
 #[derive(Clone, Debug)]
 pub struct Document {
-    nodes: Vec<Node>,
+    nodes: Nodes,
     log: RefCell<Log>,
     /// The document node that parsing, styles and layout are about. There
     /// are others for frames and those that scripts make.
@@ -449,11 +459,12 @@ impl Document {
     }
 
     pub fn new() -> Self {
-        let root = Node { parent: None, children: Vec::new(), data: NodeData::Document, place: Cell::new(0) };
+        let mut nodes = Nodes::new();
+        nodes.push(Node { parent: None, children: Vec::new(), data: NodeData::Document, place: Cell::new(0) });
         Self {
             marks: HashMap::default(),
             has_math: false,
-            nodes: vec![root],
+            nodes,
             log: Default::default(),
             page: Self::ROOT,
             quirks: QuirksMode::NoQuirks,
@@ -547,7 +558,7 @@ impl Document {
     pub fn create_element(&mut self, ns: Namespace, name: &str, attrs: Vec<Attribute>) -> NodeId {
         let template = (ns == Namespace::Html && name == "template").then(|| self.create(NodeData::Fragment));
         self.keep_inert(template);
-        self.create(NodeData::Element(Element {
+        self.create(NodeData::Element(Box::new(Element {
             ns,
             prefix: None,
             name: name.to_string(),
@@ -561,7 +572,7 @@ impl Document {
             current_src: None,
             wanted: None,
             state: ControlState::default(),
-        }))
+        })))
     }
 
     /// Sets an attribute without a namespace.
@@ -662,7 +673,7 @@ impl Document {
     /// of the tree, and `None` if too many had it.
     pub fn called(&self, root: NodeId, text: &str) -> Option<Vec<NodeId>> {
         let (a, b) = (self.ids.get(text).map_or(&[][..], |l| l), self.named.get(text).map_or(&[][..], |l| l));
-        if a.len() + b.len() > 24.max(self.nodes.len() / 64) {
+        if a.len() + b.len() > 24.max(self.nodes.left() / 64) {
             return None;
         }
         let mut list: Vec<NodeId> = Vec::new();
@@ -688,7 +699,7 @@ impl Document {
     /// tree, if there are so few that this is quicker than looking at all.
     pub fn with_class(&self, root: NodeId, class: &str) -> Option<Vec<NodeId>> {
         let Some(all) = self.classes.get(class) else { return Some(Vec::new()) };
-        if all.len() > 24.max(self.nodes.len() / 64) {
+        if all.len() > 24.max(self.nodes.left() / 64) {
             return None;
         }
         let has = |n: NodeId| self.attr(n, "class").is_some_and(|v| v.split_ascii_whitespace().any(|c| c == class));
@@ -772,9 +783,45 @@ impl Document {
         }
     }
 
+    /// How many nodes there are, whether in a tree or not.
+    pub fn left(&self) -> usize {
+        self.nodes.left()
+    }
+    /// Lets go of nodes for good. They must not be in a tree with others that
+    /// stay, and `gone` has to know them.
+    pub fn free(&mut self, nodes: &[NodeId], gone: &dyn Fn(NodeId) -> bool) {
+        nodes.iter().for_each(|n| self.nodes.free(n.0 as usize));
+        let stays = |n: &NodeId| !gone(*n);
+        let tidy = |l: &mut Vec<NodeId>| {
+            l.retain(stays);
+            !l.is_empty()
+        };
+        self.ids.retain(|_, l| tidy(l));
+        self.named.retain(|_, l| tidy(l));
+        self.marks.retain(|_, l| tidy(l));
+        self.classes.retain(|_, l| {
+            l.retain(stays);
+            !l.is_empty()
+        });
+        self.manual_slots.retain(|n, l| {
+            l.retain(stays);
+            stays(n)
+        });
+        self.margins.retain(|n, _| stays(n));
+        self.sized_by.retain(|a, b| stays(a) && stays(b));
+        self.xml.retain(stays);
+        self.inert.retain(stays);
+        self.marked.retain(stays);
+        self.cdata.retain(stays);
+        self.loose.retain(|l| stays(&l.0) && stays(&l.1));
+        self.grown.retain(|l| stays(&l.0));
+        self.found.borrow_mut().1.clear();
+        self.slots.take();
+    }
+
     /// All elements that there are, whether in a tree or not.
-    pub fn elements(&self) -> impl Iterator<Item = NodeId> {
-        (0..self.nodes.len() as u32).map(NodeId)
+    pub fn elements(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.nodes.numbers().map(NodeId)
     }
 
     /// The element that a reference to `n` means: `n` itself, or what the
@@ -1119,7 +1166,7 @@ impl Document {
     /// The name that `<template for>` finds a `<?start?>` or `<?marker?>` by.
     fn mark_name(&self, id: NodeId) -> Option<String> {
         let NodeData::ProcessingInstruction { target, data } = &self.node(id).data else { return None };
-        if !matches!(target.as_str(), "start" | "marker") {
+        if !matches!(&**target, "start" | "marker") {
             return None;
         }
         pseudo_attributes(data)?.into_iter().find(|a| a.0 == "name").map(|a| a.1)
@@ -1200,7 +1247,7 @@ impl Document {
 
     pub fn attach_shadow(&mut self, shadow: Shadow) -> NodeId {
         let host = shadow.host;
-        let root = self.create(NodeData::Shadow(shadow));
+        let root = self.create(NodeData::Shadow(Box::new(shadow)));
         if let Some(e) = self.element_mut(host) {
             e.shadow = Some(root);
         }
@@ -1210,7 +1257,7 @@ impl Document {
 
     /// Makes the tree for a view transition.
     pub fn make_overlay(&mut self, host: NodeId) -> NodeId {
-        let root = self.create(NodeData::Shadow(Shadow {
+        let root = self.create(NodeData::Shadow(Box::new(Shadow {
             host,
             open: false,
             delegates_focus: false,
@@ -1220,7 +1267,7 @@ impl Document {
             declared: false,
             no_registry: false,
             reference: None,
-        }));
+        })));
         self.has_shadow = true;
         root
     }
@@ -1628,7 +1675,8 @@ impl Document {
     fn serialize_part(&self, id: NodeId, shows: Option<Shows>, out: &mut String) {
         match &self.node(id).data {
             NodeData::Document | NodeData::Fragment | NodeData::Shadow(_) => self.serialize_children(id, out),
-            NodeData::Doctype { name, .. } => {
+            NodeData::Doctype(d) => {
+                let name = &d.name;
                 let _ = write!(out, "<!DOCTYPE {name}>");
             }
             NodeData::Comment(c) => {

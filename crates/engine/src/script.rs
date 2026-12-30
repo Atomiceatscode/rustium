@@ -162,6 +162,15 @@ pub(crate) struct Scripts {
 }
 
 impl Scripts {
+    /// Whether all is there that came with the page, and no parser is at work.
+    pub fn is_settled(&self) -> bool {
+        self.phase == Phase::Complete && self.loose.is_empty() && self.nesting == 0
+    }
+    /// The elements that something is still to happen with.
+    pub fn each_node(&self, f: &mut dyn FnMut(NodeId)) {
+        self.list.iter().flat_map(|s| [Some(s.node), s.home]).flatten().for_each(&mut *f);
+        self.ahead.iter().filter_map(|a| a.0).chain(self.next).for_each(f);
+    }
     /// Whether there are modules that waited for the page to be drawn.
     pub fn has_late(&self) -> bool {
         !self.late.is_empty()
