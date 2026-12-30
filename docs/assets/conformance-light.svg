@@ -78,8 +78,8 @@
 <path d="M232 612h472.3a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-472.3z" fill="#d9480f"/>
 <text x="716.3" y="623" font-size="12.5" fill="#1f2328">95.2%</text>
 <text x="220" y="649" font-size="13" text-anchor="end" fill="#1f2328">Web Animations</text>
-<path d="M232 638h469.6a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-469.6z" fill="#d9480f"/>
-<text x="713.6" y="649" font-size="12.5" fill="#1f2328">94.7%</text>
+<path d="M232 638h469.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-469.9z" fill="#d9480f"/>
+<text x="713.9" y="649" font-size="12.5" fill="#1f2328">94.7%</text>
 <text x="220" y="675" font-size="13" text-anchor="end" fill="#1f2328">WebCodecs</text>
 <path d="M232 664h462.7a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-462.7z" fill="#d9480f"/>
 <text x="706.7" y="675" font-size="12.5" fill="#1f2328">93.3%</text>

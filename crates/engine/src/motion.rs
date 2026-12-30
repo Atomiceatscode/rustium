@@ -844,6 +844,50 @@ impl Motion {
             self.get(id).shown = Some(shows);
         }
     }
+    /// Lets one begin or pause that waits for a frame.
+    fn get_ready(&mut self, id: u32) {
+        let now = self.time(id);
+        let a = self.get(id);
+        if let (Some(p), Some(now)) = (a.pending, now) {
+            match p {
+                Pending::Play => {
+                    if let Some(h) = a.hold {
+                        a.rate = a.pending_rate.take().unwrap_or(a.rate);
+                        a.start = Some(if a.rate == 0.0 { now } else { now - h / a.rate });
+                        if a.rate != 0.0 {
+                            a.hold = None;
+                        }
+                    } else if let (Some(s), Some(r)) = (a.start, a.pending_rate.take()) {
+                        let t = (now - s) * a.rate;
+                        a.rate = r;
+                        a.start = Some(if r == 0.0 { now } else { now - t / r });
+                        if r == 0.0 {
+                            a.hold = Some(t);
+                        }
+                    }
+                }
+                Pending::Pause => {
+                    if let (Some(s), None) = (a.start, a.hold) {
+                        a.hold = Some((now - s) * a.rate);
+                    }
+                    a.rate = a.pending_rate.take().unwrap_or(a.rate);
+                    a.start = None;
+                }
+            }
+            a.pending = None;
+            self.notes.push(Note::Ready(id));
+        }
+    }
+    /// Those that scripts have made during a frame begin with it.
+    pub fn start_new(&mut self) {
+        for id in self.running.clone() {
+            if self.anims.get(&id).is_some_and(|a| a.pending.is_some() && a.clock == Clock::Page) {
+                self.align(id);
+                self.get_ready(id);
+                self.settle(id, false, false);
+            }
+        }
+    }
 
     /// Moves the time on for a new frame.
     pub fn tick(&mut self, now: f64) {
@@ -854,37 +898,7 @@ impl Motion {
                 continue;
             }
             self.align(id);
-            let now = self.time(id);
-            let a = self.get(id);
-            if let (Some(p), Some(now)) = (a.pending, now) {
-                match p {
-                    Pending::Play => {
-                        if let Some(h) = a.hold {
-                            a.rate = a.pending_rate.take().unwrap_or(a.rate);
-                            a.start = Some(if a.rate == 0.0 { now } else { now - h / a.rate });
-                            if a.rate != 0.0 {
-                                a.hold = None;
-                            }
-                        } else if let (Some(s), Some(r)) = (a.start, a.pending_rate.take()) {
-                            let t = (now - s) * a.rate;
-                            a.rate = r;
-                            a.start = Some(if r == 0.0 { now } else { now - t / r });
-                            if r == 0.0 {
-                                a.hold = Some(t);
-                            }
-                        }
-                    }
-                    Pending::Pause => {
-                        if let (Some(s), None) = (a.start, a.hold) {
-                            a.hold = Some((now - s) * a.rate);
-                        }
-                        a.rate = a.pending_rate.take().unwrap_or(a.rate);
-                        a.start = None;
-                    }
-                }
-                a.pending = None;
-                self.notes.push(Note::Ready(id));
-            }
+            self.get_ready(id);
             self.settle(id, false, false);
             self.tell(id, false);
             let a = &self.anims[&id];

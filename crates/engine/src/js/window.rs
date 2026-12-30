@@ -232,6 +232,10 @@ pub(super) fn tick_until(vm: &mut Vm, end: Option<Instant>) {
         core(vm).step_animations(time);
         super::vitals::timed_frame(vm, |vm| frame(vm, time));
         core(vm).show_contexts();
+        if (core(vm).motion.now - time).abs() < FRAME {
+            core(vm).motion.start_new();
+            super::motion::tell(vm);
+        }
         crate::interact::settle_focus(vm);
         if core(vm).worker.is_none() {
             super::vitals::after_frame(vm);

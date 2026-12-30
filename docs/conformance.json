@@ -23,7 +23,7 @@
     {"area": "Web Storage", "passed": 1281, "total": 1311, "source": "webstorage"},
     {"area": "File API", "passed": 928, "total": 1010, "source": "FileAPI"},
     {"area": "Streams", "passed": 1531, "total": 1536, "source": "streams"},
-    {"area": "Web Animations", "passed": 4033, "total": 4258, "chart": true, "source": "web-animations"},
+    {"area": "Web Animations", "passed": 4036, "total": 4258, "chart": true, "source": "web-animations"},
     {"area": "CSS animations", "passed": 1204, "total": 1226, "source": "css/css-animations"},
     {"area": "CSS transitions", "passed": 3124, "total": 3335, "source": "css/css-transitions"},
     {"area": "CSS easing", "passed": 145, "total": 167, "source": "css/css-easing"},

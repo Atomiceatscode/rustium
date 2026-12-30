@@ -34,7 +34,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | Web Storage | `webstorage` | 1,281 | 1,311 | 97.7% |
 | File API | `FileAPI` | 928 | 1,010 | 91.8% |
 | Streams | `streams` | 1,531 | 1,536 | 99.6% |
-| Web Animations | `web-animations` | 4,033 | 4,258 | 94.7% |
+| Web Animations | `web-animations` | 4,036 | 4,258 | 94.7% |
 | CSS animations | `css/css-animations` | 1,204 | 1,226 | 98.2% |
 | CSS transitions | `css/css-transitions` | 3,124 | 3,335 | 93.6% |
 | CSS easing | `css/css-easing` | 145 | 167 | 86.8% |
