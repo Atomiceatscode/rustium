@@ -599,6 +599,9 @@ N.handlers(SourceBufferList.prototype, ['addsourcebuffer', 'removesourcebuffer']
 expose('SourceBufferList', SourceBufferList);
 const later = (o, type) => setTimeout(() => N.fire(o, type));
 
+/** Whether a buffer takes a type. Unlike for `isTypeSupported`, the codecs may
+    be left out where the data tell. */
+const canBuffer = (type) => N.canPlay(type, true) || /^\s*(audio|video)\/(webm|mp4)\s*$/i.test(type) && N.canPlay(type, false);
 class MediaSource extends EventTarget {
   constructor() {
     super();
@@ -629,7 +632,7 @@ class MediaSource extends EventTarget {
     if (!sourceState(this)) throw new TypeError('Illegal invocation');
     type = `${type}`;
     if (type === '') throw new TypeError("Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided is empty.");
-    if (!N.canPlay(type, true)) throw error('NotSupportedError', `Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('${type}') is unsupported.`);
+    if (!canBuffer(type)) throw error('NotSupportedError', `Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('${type}') is unsupported.`);
     const s = openedSource(this, 'addSourceBuffer');
     const b = new SourceBuffer(SECRET, this, type);
     s.all.push(b);
@@ -826,7 +829,7 @@ class SourceBuffer extends EventTarget {
     type = `${type}`;
     if (type === '') throw new TypeError("Failed to execute 'changeType' on 'SourceBuffer': The type provided is empty.");
     const s = needIdle(this, 'changeType');
-    if (!N.canPlay(type, true)) throw error('NotSupportedError', `Failed to execute 'changeType' on 'SourceBuffer': The type provided ('${type}') is unsupported.`);
+    if (!canBuffer(type)) throw error('NotSupportedError', `Failed to execute 'changeType' on 'SourceBuffer': The type provided ('${type}') is unsupported.`);
     reopen(this);
     s.type = type;
     if (/^audio\/(mpeg|aac)/i.test(type)) s.mode = 'sequence';

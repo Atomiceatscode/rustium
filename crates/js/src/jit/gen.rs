@@ -783,7 +783,8 @@ impl Gen<'_> {
         self.asm.mov(RAX, RDI);
         self.object_at(RAX);
         self.asm.alu_mem_int(CMP, false, M(RAX, KIND), CLOSURE_KIND);
-        self.asm.jcc(Cc::NE, slow);
+        let other = if matches!(n, 1 | 2) { self.asm.label() } else { slow };
+        self.asm.jcc(Cc::NE, other);
         self.asm.load(RAX, M(RAX, KIND + 8));
         self.asm.load32(RCX, vm_at(offset_of!(Vm, realm)));
         self.asm.alu_mem(CMP, false, RCX, M(RAX, offset_of!(Closure, realm) as i32));
@@ -800,6 +801,25 @@ impl Gen<'_> {
         self.asm.address(R10, slow);
         self.asm.int64(R11, (pc as u64 + 1) | (d as u64) << 32);
         self.asm.jmp_reg(R9);
+        if matches!(n, 1 | 2) {
+            // Functions like `Math.floor` take numbers and touch nothing.
+            self.asm.bind(other);
+            self.asm.alu_mem_int(CMP, false, M(RAX, KIND), NATIVE_KIND);
+            self.asm.jcc(Cc::NE, slow);
+            self.asm.load(RCX, M(RAX, KIND + 8));
+            self.asm.load8(RAX, M(RCX, offset_of!(NativeFn, takes) as i32));
+            self.asm.alu_int(CMP, false, RAX, n as i32);
+            self.asm.jcc(Cc::NE, slow);
+            for r in f + 2..f + 2 + n {
+                self.asm.alu_mem_int(CMP, true, tag(r), NUM);
+                self.asm.jcc(Cc::NE, slow);
+                self.asm.load_f64((r - f - 2) as X, payload(r));
+            }
+            self.asm.load(RAX, M(RCX, offset_of!(NativeFn, arith) as i32));
+            self.asm.call_reg(RAX);
+            self.asm.store_int(tag(d), NUM);
+            self.asm.store_f64(payload(d), 0);
+        }
         // The registers up to here are as they were, but for the result.
         self.asm.bind(back);
         for r in self.after.iter() {

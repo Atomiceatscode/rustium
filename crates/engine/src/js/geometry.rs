@@ -679,7 +679,7 @@ fn is_plain_sight(core: &mut Core, n: NodeId, part: Rect) -> bool {
             }
         }
     }
-    const STEPS: usize = 6;
+    const STEPS: usize = 4;
     let along = |a: f32, b: f32, i: usize| a + ((b - a) * i as f32 / STEPS as f32).clamp(0.05, (b - a - 0.05).max(0.05));
     for i in 0..=STEPS {
         for j in 0..=STEPS {

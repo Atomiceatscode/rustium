@@ -928,9 +928,16 @@ impl Vm {
     pub fn new_native_with(&mut self, name: impl Into<Str>, length: u32, f: Native, data: Vec<Value>, constructor: bool) -> ObjId {
         let shape = self.fn_shapes[0];
         let name = self.new_str(name);
-        let o = self.heap.new_obj(shape, Kind::Native(Box::new(NativeFn { realm: self.realm, f, constructor, required: 0, owner: "", guard: 0, data })));
+        let o = self.heap.new_obj(shape, Kind::Native(Box::new(NativeFn { arith: 0, takes: 0, realm: self.realm, f, constructor, required: 0, owner: "", guard: 0, data })));
         self.heap[o].slots = vec![Value::Num(length as f64), name];
         o
+    }
+    /// Says what machine code can call in place of a native function that is
+    /// given that many numbers.
+    pub(crate) fn as_arith(&mut self, f: ObjId, takes: u8, to: crate::heap::Arith) {
+        if let Kind::Native(n) = &mut self.heap[f].kind {
+            (n.arith, n.takes) = (to as usize, takes);
+        }
     }
     /// A value stored in the native function that is running.
     pub fn captured(&self, i: usize) -> Value {

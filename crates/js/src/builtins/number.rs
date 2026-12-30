@@ -225,15 +225,20 @@ fn math(vm: &mut Vm) {
         vm.constant(m, name, v, 0);
     }
     macro_rules! unary {
-        ($($name:literal $f:expr;)*) => { $(
-            vm.method(m, $name, 1, |vm, _, args| {
+        ($($name:literal $f:expr;)*) => { $({
+            extern "win64" fn quick(x: f64, _: f64) -> f64 {
+                let f: fn(f64) -> f64 = $f;
+                f(x)
+            }
+            let f = vm.method(m, $name, 1, |vm, _, args| {
                 let f: fn(f64) -> f64 = $f;
                 match arg(args, 0) {
                     Value::Num(n) => Ok(Value::Num(f(n))),
                     v => vm.to_number(v).map(|n| Value::Num(f(n))),
                 }
             });
-        )* };
+            vm.as_arith(f, 1, quick);
+        })* };
     }
     unary! {
         "abs" f64::abs; "acos" f64::acos; "acosh" f64::acosh; "asin" f64::asin;
@@ -251,12 +256,29 @@ fn math(vm: &mut Vm) {
         "sin" f64::sin; "sinh" f64::sinh; "sqrt" f64::sqrt; "tan" f64::tan; "tanh" f64::tanh; "trunc" f64::trunc;
     }
     vm.method(m, "atan2", 2, |vm, _, args| Ok(Value::Num(vm.to_number(arg(args, 0))?.atan2(vm.to_number(arg(args, 1))?))));
-    vm.method(m, "pow", 2, |vm, _, args| Ok(Value::Num(power(vm.to_number(arg(args, 0))?, vm.to_number(arg(args, 1))?))));
-    vm.method(m, "imul", 2, |vm, _, args| {
+    let pow = vm.method(m, "pow", 2, |vm, _, args| Ok(Value::Num(power(vm.to_number(arg(args, 0))?, vm.to_number(arg(args, 1))?))));
+    extern "win64" fn quick_pow(a: f64, b: f64) -> f64 {
+        power(a, b)
+    }
+    vm.as_arith(pow, 2, quick_pow);
+    let imul = vm.method(m, "imul", 2, |vm, _, args| {
         Ok(Value::Num(vm.to_int32(arg(args, 0))?.wrapping_mul(vm.to_int32(arg(args, 1))?) as f64))
     });
-    vm.method(m, "max", 2, |vm, _, args| extreme(vm, args, f64::NEG_INFINITY, |a, b| b > a || a == 0.0 && b == 0.0 && a.is_sign_negative()));
-    vm.method(m, "min", 2, |vm, _, args| extreme(vm, args, f64::INFINITY, |a, b| b < a || a == 0.0 && b == 0.0 && b.is_sign_negative()));
+    extern "win64" fn quick_imul(a: f64, b: f64) -> f64 {
+        number::to_int32(a).wrapping_mul(number::to_int32(b)) as f64
+    }
+    vm.as_arith(imul, 2, quick_imul);
+    extern "win64" fn quick_max(a: f64, b: f64) -> f64 {
+        // Something added to NaN is NaN, and the zeros make a positive one.
+        if a > b { a } else if b > a { b } else if a == b { if a == 0.0 { a + b } else { a } } else { f64::NAN }
+    }
+    extern "win64" fn quick_min(a: f64, b: f64) -> f64 {
+        if a < b { a } else if b < a { b } else if a == b { if a == 0.0 && b.is_sign_negative() { b } else { a } } else { f64::NAN }
+    }
+    let max = vm.method(m, "max", 2, |vm, _, args| extreme(vm, args, f64::NEG_INFINITY, |a, b| b > a || a == 0.0 && b == 0.0 && a.is_sign_negative()));
+    let min = vm.method(m, "min", 2, |vm, _, args| extreme(vm, args, f64::INFINITY, |a, b| b < a || a == 0.0 && b == 0.0 && b.is_sign_negative()));
+    vm.as_arith(max, 2, quick_max);
+    vm.as_arith(min, 2, quick_min);
     vm.method(m, "hypot", 2, |vm, _, args| {
         let list = args.iter().map(|&v| vm.to_number(v)).collect::<Res<Vec<_>>>()?;
         if list.iter().any(|n| n.is_infinite()) {

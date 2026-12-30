@@ -556,8 +556,13 @@ pub const KEPT: u8 = 4;
 pub const SEALED: u8 = 2;
 
 pub type Native = fn(&mut Vm, Value, &[Value]) -> Result<Value, Value>;
+pub type Arith = extern "win64" fn(f64, f64) -> f64;
 
 pub struct NativeFn {
+    /// For functions that make a number out of numbers and touch nothing
+    /// else: an `Arith`, and how many it takes. Machine code calls that.
+    pub arith: usize,
+    pub takes: u8,
     pub realm: u32,
     pub f: Native,
     pub constructor: bool,
@@ -910,6 +915,7 @@ pub const ORDINARY_KIND: i32 = 0;
 pub const ARRAY_KIND: i32 = 1;
 pub const TYPED_KIND: i32 = 2;
 pub const CLOSURE_KIND: i32 = 3;
+pub const NATIVE_KIND: i32 = 4;
 
 /// The tag comes first, and the length of an array right after it.
 #[repr(u32)]

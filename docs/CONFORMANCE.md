@@ -20,15 +20,15 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | JavaScript: Intl | `test262 intl402/` | 3,156 | 3,436 | 91.8% |
 | DOM | `dom` | 65,263 | 65,787 | 99.2% |
 | HTML elements in the DOM | `html/dom` | 69,541 | 69,872 | 99.5% |
-| HTML semantics and forms | `html/semantics` | 19,621 | 20,311 | 96.6% |
+| HTML semantics and forms | `html/semantics` | 19,627 | 20,322 | 96.5% |
 | HTML syntax | `html/syntax` | 8,780 | 8,871 | 98.9% |
 | HTML web application APIs | `html/webappapis` | 2,712 | 3,091 | 87.7% |
-| Navigation and windows | `html/browsers` | 2,833 | 3,125 | 90.6% |
-| Canvas 2D | `html/canvas` | 5,577 | 5,853 | 95.2% |
+| Navigation and windows | `html/browsers` | 2,834 | 3,125 | 90.6% |
+| Canvas 2D | `html/canvas` | 5,572 | 5,853 | 95.1% |
 | Web workers | `workers` | 1,143 | 1,227 | 93.1% |
 | Web messaging | `webmessaging` | 237 | 248 | 95.5% |
-| WebSocket | `websockets` | 1,217 | 1,473 | 82.6% |
-| Fetch | `fetch/api` | 2,598 | 2,647 | 98.1% |
+| WebSocket | `websockets` | 1,216 | 1,473 | 82.5% |
+| Fetch | `fetch/api` | 2,600 | 2,647 | 98.2% |
 | XMLHttpRequest | `xhr` | 1,558 | 1,605 | 97.0% |
 | URL API | `url` | 10,784 | 10,793 | 99.9% |
 | Web Storage | `webstorage` | 1,281 | 1,311 | 97.7% |
@@ -46,7 +46,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | MathML | `mathml` | 4,555 | 4,628 | 98.4% |
 | DOM parsing and XML | `domparsing` | 3,736 | 3,813 | 97.9% |
 | Web Cryptography | `WebCryptoAPI` | 35,507 | 35,507 | 100% |
-| Encoding | `encoding` | 1,139,901 | 1,140,007 | 99.9% |
+| Encoding | `encoding` | 1,139,904 | 1,140,007 | 99.9% |
 | Compression | `compression` | 338 | 338 | 100% |
 | CSS color | `css/css-color` | 12,598 | 12,802 | 98.4% |
 | CSS grid | `css/css-grid` | 14,221 | 15,461 | 91.9% |
@@ -69,31 +69,31 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS font loading | `css/css-font-loading` | 189 | 242 | 78.0% |
 | CSS properties and values | `css/css-properties-values-api` | 859 | 1,034 | 83.0% |
 | IndexedDB | `IndexedDB` | 1,634 | 1,647 | 99.2% |
-| Media source extensions | `media-source` | 554 | 677 | 81.8% |
+| Media source extensions | `media-source` | 594 | 677 | 87.7% |
 | CSS containment | `css/css-contain` | 470 | 528 | 89.0% |
 | Accessible names | `accname` | 482 | 483 | 99.7% |
 | Accessibility of HTML | `html-aam` | 761 | 776 | 98.0% |
-| Service workers | `service-workers` | 1,825 | 2,103 | 86.7% |
-| Content security policy | `content-security-policy` | 3,588 | 4,352 | 82.4% |
+| Service workers | `service-workers` | 1,826 | 2,103 | 86.8% |
+| Content security policy | `content-security-policy` | 3,586 | 4,352 | 82.3% |
 | Mixed content | `mixed-content` | 2,180 | 2,272 | 95.9% |
 | Referrer policy | `referrer-policy` | 8,376 | 8,456 | 99.0% |
 | WebRTC | `webrtc` | 2,334 | 2,406 | 97.0% |
 | WebCodecs | `webcodecs` | 2,333 | 2,495 | 93.5% |
 | WebTransport | `webtransport` | 355 | 382 | 92.9% |
-| Web Audio | `webaudio` | 5,643 | 5,833 | 96.7% |
+| Web Audio | `webaudio` | 5,641 | 5,813 | 97.0% |
 | Media capture | `mediacapture-streams` | 464 | 498 | 93.1% |
 | Encrypted media | `encrypted-media` | 250 | 292 | 85.6% |
 | Cookies | `cookies` | 1,174 | 1,216 | 96.5% |
 | Cookie store | `cookiestore` | 313 | 326 | 96.0% |
 | Private files | `fs` | 265 | 278 | 95.3% |
 | Editing | `editing` | 95,127 | 107,699 | 88.3% |
-| Selection | `selection` | 34,033 | 34,089 | 99.8% |
+| Selection | `selection` | 34,032 | 34,089 | 99.8% |
 | Notifications | `notifications` | 132 | 183 | 72.1% |
 | Permissions | `permissions` | 104 | 110 | 94.5% |
 | Payment request | `payment-request` | 198 | 220 | 90.0% |
 | Trusted types | `trusted-types` | 2,716 | 2,760 | 98.4% |
 | Import maps | `import-maps` | 364 | 396 | 91.9% |
-| Resource timing | `resource-timing` | 897 | 1,034 | 86.7% |
+| Resource timing | `resource-timing` | 892 | 1,034 | 86.2% |
 | Intersection observer | `intersection-observer` | 402 | 459 | 87.5% |
 | Resize observer | `resize-observer` | 128 | 135 | 94.8% |
 | CSS text | `css/css-text` | 5,273 | 5,784 | 91.1% |
