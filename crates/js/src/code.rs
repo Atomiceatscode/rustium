@@ -106,6 +106,12 @@ pub enum Op {
     Dec { d: Reg, s: Reg },
     ToNumeric { d: Reg, s: Reg },
     ToStr { d: Reg, s: Reg },
+    /// Makes a value ready to become part of a string: objects turn into
+    /// something simple, with a hint of `string` if it is in a template.
+    ToPart { s: Reg, template: bool },
+    /// A string of the texts `joins[i]` with the values of the registers from
+    /// `f` on between them.
+    Join { d: Reg, i: u32, f: Reg },
     ToKey { d: Reg, s: Reg },
     Neg { d: Reg, s: Reg },
     Plus { d: Reg, s: Reg },
@@ -369,6 +375,7 @@ pub struct Code {
     pub funcs: Vec<(Rc<Func>, Atom)>,
     pub classes: Vec<ClassInfo>,
     pub templates: Vec<TemplateParts>,
+    pub joins: Vec<Box<[Atom]>>,
     pub regexes: Vec<RegexSource>,
     pub caches: Vec<Cell<Cache>>,
     /// Source positions of instructions that can fail, in order.

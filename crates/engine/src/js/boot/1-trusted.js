@@ -12,7 +12,8 @@ const queueReport = (o, r) => {
   reportsDue = true;
   setTimeout(() => {
     reportsDue = false;
-    for (const o of [...reportWatchers]) if (o.records.length) { const l = o.records; o.records = []; try { Reflect.apply(o.f, o.self, [l, o.self]); } catch (e) { reportError(e); } }
+    const due = [...reportWatchers].filter((o) => o.records.length).map((o) => { const l = o.records; o.records = []; return [o, l]; });
+    for (const [o, l] of due) try { Reflect.apply(o.f, o.self, [l, o.self]); } catch (e) { reportError(e); }
   });
 };
 class ReportingObserver {
@@ -121,6 +122,10 @@ class SecurityPolicyViolationEvent extends Event {
 }
 expose('SecurityPolicyViolationEvent', SecurityPolicyViolationEvent);
 register('unwelcome', (type, blockedURL, destination, group, enforced) => giveReport('coep', { type, blockedURL, destination, disposition: enforced ? 'enforce' : 'reporting' }, group ? [group] : []));
+register('unruly', (potential, featureId, disposition, group, at, message) => {
+  const place = potential ? { allowAttribute: at[0], srcAttribute: at[1] } : { sourceFile: at[0] ?? null, lineNumber: at[1] ?? null, columnNumber: at[2] ?? null };
+  giveReport(potential ? 'potential-permissions-policy-violation' : 'permissions-policy-violation', { ...place, featureId, disposition, message }, group ? [group] : []);
+});
 register('violated', (node, reportOnly, directive, blockedURI, originalPolicy, sample, documentURI, referrer, sourceFile, group, reports, lineNumber, columnNumber, statusCode, integrity) => {
   const groups = group ? group.split(' ') : [];
   if (integrity) return giveReport('integrity-violation', { documentURL: documentURI, blockedURL: blockedURI, destination: directive, reportOnly }, groups);

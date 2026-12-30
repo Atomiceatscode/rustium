@@ -178,6 +178,8 @@ pub(crate) struct Frames {
     /// The histories of windows.
     sessions: HashMap<u32, Session>,
     pub reason: Reason,
+    /// The user has asked for the window that is opening.
+    by_user: bool,
     /// How many entries the page's history had before it.
     pub before: u32,
 }
@@ -830,6 +832,7 @@ fn is_apart(vm: &Vm) -> bool {
 fn allowed(vm: &mut Vm) -> bool {
     let now = std::time::Instant::now();
     let active = core(vm).activation.as_ref().and_then(|a| a.until).is_some_and(|t| t > now);
+    frames(vm).by_user = active;
     if active {
         use_activation(vm);
     }
@@ -848,6 +851,7 @@ fn first(vm: &mut Vm, ctx: u32, url: Url, request: Request) {
         let c = &mut frames(vm).contexts[ctx as usize];
         (c.source, c.heir) = (Some(from), Some(heir));
         load(vm, ctx, url, request, How::Replace);
+        frames(vm).by_user = false;
     }
 }
 
@@ -1662,6 +1666,7 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
         let frame = crate::features::Frame::new(doc.attr(n, "allow"), doc.attr(n, "allowfullscreen").is_some(), given);
         let inner = new.origin.clone();
         new.rules.features.enclose(&outer.rules.features, &own, &inner, &frame);
+        new.rules.hints = outer.rules.hints.clone();
     }
     // What the user has done lasts within an origin, but not for long.
     let before = core_of(vm, old).filter(|c| !first && c.activation.is_some() && c.origin == new.origin);
@@ -1890,6 +1895,8 @@ fn load(vm: &mut Vm, ctx: u32, mut url: Url, mut request: Request, how: How) {
             let core = core(vm);
             let using = if core.is_holder(n) { Use::Object } else { Use::Frame };
             request.place = core.place_within(n, &core.doc);
+            super::device::hoped(vm, n);
+            let core = super::core(vm);
             if url.scheme == "http" && crate::policy::upgrades(&core.rules) {
                 url.scheme = "https".into();
             }
@@ -1898,6 +1905,9 @@ fn load(vm: &mut Vm, ctx: u32, mut url: Url, mut request: Request, how: How) {
                 request.guard = core.guard(using, &url, &Asker::default());
             }
         });
+    }
+    if frames(vm).by_user || core(vm).activation.as_ref().and_then(|a| a.until).is_some_and(|t| t > std::time::Instant::now()) {
+        request.headers.push(("Sec-Fetch-User".into(), "?1".into()));
     }
     let c = &mut frames(vm).contexts[ctx as usize];
     if !std::mem::take(&mut c.asked) {
@@ -1910,7 +1920,7 @@ fn load(vm: &mut Vm, ctx: u32, mut url: Url, mut request: Request, how: How) {
     }
     let core_ = core(vm);
     let id = core_.env.new_load();
-    request.headers.push(("Accept".into(), "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".into()));
+    request.headers.push(("Accept".into(), "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8".into()));
     let allowed = permitted && core_.may_load(&url);
     let element = core_.frames.contexts[ctx as usize].element;
     // What is in a frame without an origin of its own is no better off.

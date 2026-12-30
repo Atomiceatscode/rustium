@@ -817,6 +817,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   }
   send(body = null) {
     if (this.#state !== 1 || this.#sent) throw error('InvalidStateError', "Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.");
+    if (this.#sync && N.isPage() && !N.may('sync-xhr')) throw error('NetworkError', "Failed to execute 'send' on 'XMLHttpRequest': Synchronous requests are disabled by permissions policy.");
     let bytes = null;
     if (this.#method !== 'GET' && this.#method !== 'HEAD' && body != null) {
       const isDoc = typeof body === 'object' && body.nodeType === 9;

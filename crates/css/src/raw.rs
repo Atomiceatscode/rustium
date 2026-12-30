@@ -36,7 +36,9 @@ const INHERITED: &[&str] = &[
 ];
 
 fn find<'a>(raw: &'a Raw, name: &str) -> Option<&'a Rc<[Token]>> {
-    raw.iter().find(|r| r.0 == name).map(|r| &r.1)
+    // Most names differ in their length or how they end.
+    let is = |r: &str| r.len() == name.len() && r.as_bytes().last() == name.as_bytes().last() && r == name;
+    raw.iter().find(|r| is(r.0)).map(|r| &r.1)
 }
 fn place(raw: &mut Raw, name: &'static str, value: Option<Rc<[Token]>>) {
     let at = raw.iter().position(|r| r.0 == name);

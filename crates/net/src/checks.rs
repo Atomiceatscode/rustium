@@ -39,6 +39,61 @@ pub struct Place {
     pub embed: Embed,
     /// What is only reported.
     pub watch: Embed,
+    /// What requests tell about the browser. For a new page it is what its site
+    /// would get if it has asked for it.
+    pub hints: Vec<Hint>,
+}
+/// The header, its value, and the origins that get it.
+pub type Hint = (String, String, Vec<String>);
+
+/// The names in `Accept-CH` and `Critical-CH`, unless the list is broken.
+pub fn hint_names(list: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for w in list.split(',').map(|w| w.trim_matches([' ', '\t'])) {
+        let name = w.split(';').next().unwrap_or("").trim_end();
+        let fine = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '*') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~:/".contains(&b));
+        if !fine {
+            return Vec::new();
+        }
+        out.push(name.to_ascii_lowercase());
+    }
+    out
+}
+/// Whether something like `https://*.example.com` has an origin.
+pub fn is_wild_for(rule: &str, origin: &str) -> bool {
+    let Some((scheme, rest)) = rule.split_once("://*.") else { return false };
+    let Some(o) = origin.strip_prefix(scheme).and_then(|o| o.strip_prefix("://")) else { return false };
+    o.strip_suffix(rest).is_some_and(|h| h.ends_with('.'))
+}
+/// What everyone gets who can be trusted, without asking for it.
+const FREE: [(&str, &str); 3] = [("sec-ch-ua", ""), ("sec-ch-ua-mobile", "?0"), ("sec-ch-ua-platform", "\"Windows\"")];
+
+/// Whether a request is for the page in a window.
+pub(crate) fn is_top(r: &Request) -> bool {
+    r.navigation && r.place.around.is_empty()
+}
+/// The hints for an address, whose site has asked for some of them.
+pub(crate) fn hints<'a>(url: &Url, r: &'a Request, asked: &[String]) -> Vec<(&'a str, String)> {
+    let has = |n: &str| r.headers.iter().any(|h| h.0.eq_ignore_ascii_case(n));
+    // Asking for permission says nothing yet.
+    if !is_trustworthy(url) || has("access-control-request-method") || has("service-worker") {
+        return Vec::new();
+    }
+    let (top, origin) = (is_top(r), url.origin());
+    let given = |n: &str| r.place.hints.iter().find(|h| h.0 == n);
+    let mut out = Vec::new();
+    for (n, v) in FREE {
+        if !has(n) && (top || given(n).is_none()) {
+            out.push((n, if v.is_empty() { crate::brands() } else { v.to_string() }));
+        }
+    }
+    for (n, v, to) in &r.place.hints {
+        let wanted = if top { asked.contains(n) && !FREE.iter().any(|f| f.0 == n) } else { to.iter().any(|o| o == "*" || *o == origin || is_wild_for(o, &origin)) };
+        if wanted && !has(n) {
+            out.push((n, v.clone()));
+        }
+    }
+    out
 }
 impl Place {
     /// Whether it is in a frame without credentials.

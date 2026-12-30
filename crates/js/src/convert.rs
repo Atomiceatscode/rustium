@@ -174,19 +174,7 @@ impl Vm {
                     return Ok(self.heap.unit_str(b'0' as u16 + n as u16));
                 }
                 if n.abs() < 1e15 && n.trunc() == n {
-                    let (mut text, mut at, mut left) = ([0u8; 20], 20, n.abs() as u64);
-                    while left > 0 {
-                        at -= 1;
-                        text[at] = b'0' + (left % 10) as u8;
-                        left /= 10;
-                    }
-                    if n < 0.0 {
-                        at -= 1;
-                        text[at] = b'-';
-                    }
-                    if at < 20 {
-                        return Ok(self.heap.new_narrow(&text[at..]));
-                    }
+                    return Ok(self.heap.new_narrow(whole(n, &mut [0; 20])));
                 }
                 return Ok(self.heap.new_str(number::to_string(n).into()));
             }
@@ -408,6 +396,71 @@ impl Vm {
             Some(s) => Ok(Value::Str(s)),
             None => Err(self.range_error("Invalid string length")),
         }
+    }
+
+    /// What a value is before it becomes part of a string.
+    pub(crate) fn to_part(&mut self, v: Value, template: bool) -> Res {
+        match v {
+            Value::Str(_) | Value::Num(_) | Value::Bool(_) | Value::Undefined | Value::Null => Ok(v),
+            _ => {
+                let v = self.to_primitive(v, if template { Hint::String } else { Hint::Default })?;
+                Ok(Value::Str(self.to_string(v)?))
+            }
+        }
+    }
+    /// Puts texts together with values in registers, which are at `from` on
+    /// the stack.
+    pub(crate) fn join_parts(&mut self, texts: &[Atom], from: usize) -> Res {
+        let mut all = [0u8; 160];
+        let mut n = 0;
+        let mut put = |s: &[u8]| {
+            let Some(to) = all.get_mut(n..n + s.len()) else { return false };
+            // Mostly a few characters, for which a call takes too long.
+            if s.len() < 8 {
+                to.iter_mut().zip(s).for_each(|(a, b)| *a = *b);
+            } else {
+                to.copy_from_slice(s);
+            }
+            n += s.len();
+            true
+        };
+        let mut short = true;
+        for (i, &t) in texts.iter().enumerate() {
+            if t != a::EMPTY {
+                let Str::Narrow(s) = self.heap.atoms.get(t) else {
+                    short = false;
+                    break;
+                };
+                short &= put(s);
+            }
+            if i + 1 < texts.len() {
+                short &= match self.stack[from + i] {
+                    Value::Str(s) => self.heap.narrow(s).is_some_and(&mut put),
+                    Value::Num(n) if n.abs() < 1e15 && n.trunc() == n => {
+                        let mut text = [0; 20];
+                        put(whole(n, &mut text))
+                    }
+                    Value::Num(n) => put(number::to_string(n).as_bytes()),
+                    Value::Bool(b) => put(if b { b"true" } else { b"false" }),
+                    Value::Null => put(b"null"),
+                    _ => put(b"undefined"),
+                };
+            }
+            if !short {
+                break;
+            }
+        }
+        if short {
+            return Ok(Value::Str(self.heap.new_narrow(&all[..n])));
+        }
+        let mut v = self.heap.atom_str(texts[0]);
+        for (i, &t) in texts[1..].iter().enumerate() {
+            let s = self.to_string(self.stack[from + i])?;
+            for s in [s, self.heap.atom_str(t)] {
+                v = self.heap.concat(v, s).ok_or(()).or_else(|_| Err(self.range_error("Invalid string length")))?;
+            }
+        }
+        Ok(Value::Str(v))
     }
 
     pub fn add(&mut self, x: Value, y: Value) -> Res {
@@ -711,4 +764,22 @@ pub fn power(x: f64, y: f64) -> f64 {
         return f64::NAN;
     }
     x.powf(y)
+}
+
+/// The digits of a whole number below 1e15, with a sign if it is negative.
+fn whole(n: f64, text: &mut [u8; 20]) -> &[u8] {
+    let (mut at, mut left) = (20, n.abs() as u64);
+    loop {
+        at -= 1;
+        text[at] = b'0' + (left % 10) as u8;
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    if n < 0.0 {
+        at -= 1;
+        text[at] = b'-';
+    }
+    &text[at..]
 }

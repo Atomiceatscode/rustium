@@ -42,15 +42,15 @@ impl Pack for Request {
         let at = |u: &Option<Url>| u.clone().map(At);
         (self.method.clone(), self.headers.clone(), at(&self.referrer), at(&self.initiator), self.policy, self.anonymous).put(out);
         (self.crossed, self.keep_redirects, self.cache, self.navigation, self.set).put(out);
-        (self.place.around.clone(), self.place.strict, self.place.upgrade, self.place.embed, self.place.watch).put(out);
+        (self.place.around.clone(), self.place.strict, self.place.upgrade, self.place.embed, self.place.watch, self.place.hints.clone()).put(out);
         self.body.put(out);
     }
     fn get(from: &mut &[u8]) -> Option<Request> {
         type First = (String, Vec<(String, String)>, Option<At>, Option<At>, ReferrerPolicy, bool);
         let (method, headers, referrer, initiator, policy, anonymous) = First::get(from)?;
         let (crossed, keep_redirects, cache, navigation, set) = Pack::get(from)?;
-        let (around, strict, upgrade, embed, watch) = Pack::get(from)?;
-        let place = Place { around, strict, upgrade, embed, watch };
+        let (around, strict, upgrade, embed, watch, hints) = Pack::get(from)?;
+        let place = Place { around, strict, upgrade, embed, watch, hints };
         let (referrer, initiator) = (referrer.map(|a| a.0), initiator.map(|a| a.0));
         Some(Request { method, headers, referrer, initiator, policy, anonymous, crossed, keep_redirects, cache, navigation, set, place, body: Pack::get(from)?, ..Default::default() })
     }

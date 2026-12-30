@@ -224,6 +224,8 @@ pub fn has_step(op: &Op) -> bool {
             | GetGlobal { .. }
             | GetGlobalOr { .. }
             | ToStr { .. }
+            | ToPart { .. }
+            | Join { .. }
             | InstanceOf { .. }
             | InitElem { .. }
             | SetGlobal { .. }
@@ -276,6 +278,8 @@ fn kind(op: &Op) -> u8 {
         Op::SetElem { .. } => 18,
         Op::Add { .. } => 19,
         Op::TypeOf { .. } => 20,
+        Op::Join { .. } => 21,
+        Op::ToPart { .. } => 22,
         _ => 0,
     }
 }
@@ -302,6 +306,8 @@ pub fn step_of(op: &Op) -> usize {
         18 => step::<18>,
         19 => step::<19>,
         20 => step::<20>,
+        21 => step::<21>,
+        22 => step::<22>,
         _ => step::<0>,
     };
     f as usize
@@ -576,6 +582,8 @@ fn one<const K: u8>(vm: &mut Vm, code: &Code, base: usize, pc: usize) -> Result<
             }
             (d, v)
         }
+        Op::ToPart { s, template } => (s, vm.to_part(r(vm, s), template)?),
+        Op::Join { d, i, f } => (d, vm.join_parts(&code.joins[i as usize], base + f as usize)?),
         Op::ToStr { d, s } => (d, Value::Str(vm.to_string(r(vm, s))?)),
         Op::InstanceOf { d, a, b } => (d, Value::Bool(vm.instance_of(r(vm, a), r(vm, b))?)),
         Op::Iter { d, s, .. } => {

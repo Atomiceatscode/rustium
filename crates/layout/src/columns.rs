@@ -224,8 +224,10 @@ impl Cuts {
         if let Some(lines) = lines {
             let n = lines.len() - 1;
             let (orphans, widows) = least_lines(s);
+            // Too few lines after a break are less bad than too few before it.
+            let last = orphans.max(n.saturating_sub(widows));
             for i in 1..n {
-                self.at(y + lines[i], avoid || i < orphans || n - i < widows);
+                self.at(y + lines[i], avoid || i < orphans || i > last || n <= widows);
             }
             return self.space(y + lines[n], bottom, avoid);
         }

@@ -242,6 +242,9 @@ impl Fetcher {
                 job.request.headers.push((k.into(), v.into()));
             }
         }
+        if job.request.navigation && job.request.place.around.is_empty() {
+            job.request.place.hints = crate::hints::for_window();
+        }
         // What changes something tells where it comes from.
         if job.request.navigation && job.request.method == "POST" && !job.request.headers.iter().any(|h| h.0.eq_ignore_ascii_case("origin")) {
             let r = &job.request;

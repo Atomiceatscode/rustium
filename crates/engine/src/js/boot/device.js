@@ -123,7 +123,7 @@ if (secure) {
       if (this !== one) throw illegal();
       among(['screen'], 'WakeLockType')(type);
       if (inactive()) throw error('NotAllowedError', "Failed to execute 'request' on 'WakeLock': The document is not active");
-      if (!N.allows('screen-wake-lock')) throw error('NotAllowedError', "Failed to execute 'request' on 'WakeLock': Access to Screen Wake Lock features is disallowed by permissions policy");
+      if (!N.may('screen-wake-lock')) throw error('NotAllowedError', "Failed to execute 'request' on 'WakeLock': Access to Screen Wake Lock features is disallowed by permissions policy");
       if (global.document.hidden) throw error('NotAllowedError', "Failed to execute 'request' on 'WakeLock': The requesting page is not visible");
       if (consent['screen-wake-lock'] === 'denied') throw error('NotAllowedError', "Failed to execute 'request' on 'WakeLock': Wake Lock permission request denied");
       await new Promise((f) => setTimeout(f));
@@ -152,7 +152,7 @@ if (secure) {
     async start(options = undefined) {
       const s = idles(this), o = read(options, 'IdleOptions', [['signal', (v) => { if (!(v instanceof AbortSignal)) throw new TypeError("Failed to convert value to 'AbortSignal'."); return v; }], ['threshold', (v) => { v = dbl(v); if (v < 0) throw new TypeError('Value is outside the range.'); return v; }, 60000]]);
       if (inactive()) throw error('InvalidStateError', 'Execution context is detached.');
-      if (!N.allows('idle-detection')) throw error('NotAllowedError', "Failed to execute 'start' on 'IdleDetector': Access to the feature \"idle-detection\" is disallowed by permissions policy.");
+      if (!N.may('idle-detection')) throw error('NotAllowedError', "Failed to execute 'start' on 'IdleDetector': Access to the feature \"idle-detection\" is disallowed by permissions policy.");
       if (o.threshold < 60000) throw new TypeError("Failed to execute 'start' on 'IdleDetector': Minimum threshold is 1 minute.");
       if (o.signal?.aborted) throw o.signal.reason;
       if (s.on) throw error('InvalidStateError', "Failed to execute 'start' on 'IdleDetector': Idle detector is already started.");
@@ -272,7 +272,7 @@ if (secure) {
   async function run(r) {
     if (inactive()) { setTimeout(() => fail(r, 2, 'Document is not fully active.')); return false; }
     if (!secure) { queueMicrotask(() => fail(r, 1, 'Only secure origins are allowed (see: https://goo.gl/Y0ZkNV).')); return false; }
-    if (!N.allows('geolocation')) { queueMicrotask(() => fail(r, 1, 'Geolocation has been disabled in this document by permissions policy.')); return false; }
+    if (!N.may('geolocation')) { queueMicrotask(() => fail(r, 1, 'Geolocation has been disabled in this document by permissions policy.')); return false; }
     if (!await askFor(['geolocation'], 'wants to know where you are')) { if (!r.over) fail(r, 1, 'User denied Geolocation'); return false; }
     if (r.over) return false;
     if (r.first && cached && r.options.maximumAge > 0 && Date.now() - cached.timestamp <= r.options.maximumAge) { r.first = false; call(r.ok, undefined, cached); return true; }
@@ -501,7 +501,7 @@ if (secure) {
   const may = async (method, kind) => {
     const no = (t) => error('NotAllowedError', `Failed to execute '${method}' on 'Clipboard': ${t}`);
     if (inactive()) throw no('Document is not focused.');
-    if (!N.allows(kind)) throw no(`The Clipboard API has been blocked because of a permissions policy applied to the current document. See https://crbug.com/414348233 for more details.`);
+    if (!N.may(kind)) throw no(`The Clipboard API has been blocked because of a permissions policy applied to the current document. See https://crbug.com/414348233 for more details.`);
     if (kind === 'clipboard-read' ? !await askFor([kind], 'wants to see what you have copied') : consent[kind] === 'denied') throw no(`${kind === 'clipboard-read' ? 'Read' : 'Write'} permission denied.`);
   };
   let changes = 0;
@@ -625,7 +625,7 @@ if (secure) {
     async getLayoutMap() {
       if (this !== one) throw illegal();
       if (inactive()) throw error('InvalidStateError', 'Current document is detached.');
-      if (!N.allows('keyboard-map')) throw error('SecurityError', 'getLayoutMap() must be called from a top-level browsing context or allowed by the permission policy.');
+      if (!N.may('keyboard-map')) throw error('SecurityError', 'getLayoutMap() must be called from a top-level browsing context or allowed by the permission policy.');
       return layout ??= new KeyboardLayoutMap(SECRET);
     }
   }
@@ -743,7 +743,7 @@ if (secure) {
   const passkey = (o, kind) => {
     const { publicKey } = o;
     if (origin() === 'null') throw error('NotAllowedError', 'The origin of the document is opaque.');
-    if (!N.allows(`publickey-credentials-${kind}`)) throw error('NotAllowedError', `The 'publickey-credentials-${kind}' feature is not enabled in this document. Permissions Policy may be used to delegate Web Authentication capabilities to cross-origin child frames.`);
+    if (!N.may(`publickey-credentials-${kind}`)) throw error('NotAllowedError', `The 'publickey-credentials-${kind}' feature is not enabled in this document. Permissions Policy may be used to delegate Web Authentication capabilities to cross-origin child frames.`);
     if (publicKey === null || typeof publicKey !== 'object') throw new TypeError("The provided value is not of type 'object'.");
     if (publicKey.challenge === undefined) throw new TypeError("Failed to read the 'challenge' property: Required member is undefined.");
     const domain = kind === 'create' ? publicKey.rp?.id : publicKey.rpId, host = global.location.hostname;

@@ -57,6 +57,69 @@ fn policy(vm: &mut Vm, frame: Option<NodeId>) -> (Features, String) {
     (c.rules.features.within(&c.origin, &inner, &f), inner)
 }
 
+/// How the policies see something: whether it is allowed, and otherwise or if
+/// that is only watched, how and to whom it is reported.
+fn judged(vm: &mut Vm, what: &str) -> (bool, Option<(&'static str, String)>) {
+    let c = core(vm);
+    let of = |f: &Features| f.allows(what, &c.origin, &c.origin);
+    let ok = of(&c.rules.features);
+    let told = if !ok {
+        Some(("enforce", c.rules.features.told(what).to_string()))
+    } else if !of(&c.rules.features_watch) {
+        Some(("report", c.rules.features_watch.told(what).to_string()))
+    } else {
+        None
+    };
+    (ok, told)
+}
+/// Reports that something was against a policy.
+fn tell(vm: &mut Vm, potential: bool, what: &str, how: &str, group: &str, at: &[Value]) {
+    let mark = vm.mark();
+    let at = Value::Obj(vm.new_array(at.to_vec()));
+    vm.keep(at);
+    let args = [what, how, group, if potential { "Permissions policy violation: a frame is given what its page may not use." } else { "Permissions policy violation: this is not allowed in this document." }].map(|s| {
+        let s = vm.new_str(s);
+        vm.keep(s);
+        s
+    });
+    if let Err(e) = super::hosted(vm, "unruly", &[Value::Bool(potential), args[0], args[1], args[2], at, args[3]]) {
+        super::report(vm, e);
+    }
+    vm.release(mark);
+}
+/// Whether the document may use something that it is about to use.
+pub(super) fn may(vm: &mut Vm, what: &str) -> bool {
+    let (ok, told) = judged(vm, what);
+    if let Some((how, group)) = told {
+        let at = match vm.position() {
+            Some((url, line, column)) => {
+                let url = vm.new_str(url.as_str());
+                vm.keep(url);
+                vec![url, Value::Num(line as f64), Value::Num(column as f64)]
+            }
+            None => Vec::new(),
+        };
+        tell(vm, false, what, how, &group, &at);
+    }
+    ok
+}
+/// Reports what a frame wants in vain.
+pub(super) fn hoped(vm: &mut Vm, n: NodeId) {
+    let c = core(vm);
+    let Some(allow) = c.doc.attr(n, "allow").map(str::to_string) else { return };
+    let src = c.doc.attr(n, "src").unwrap_or("").to_string();
+    for what in features::Frame::new(Some(&allow), false, None).wishes().collect::<Vec<_>>() {
+        if let (_, Some((how, group))) = judged(vm, what) {
+            let at = [&allow, &src].map(|s| {
+                let s = vm.new_str(s.as_str());
+                vm.keep(s);
+                s
+            });
+            tell(vm, true, what, how, &group, &at);
+        }
+    }
+}
+
 pub(super) fn natives(vm: &mut Vm, o: ObjId) {
     const NATIVES: &[M] = &[
         // Whether the document may use something.
@@ -64,6 +127,11 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let what = text(vm, args, 0)?;
             let c = core(vm);
             Ok(Value::Bool(c.rules.features.allows(&what, &c.origin, &c.origin)))
+        }),
+        // The same for what is used now, which is reported if it is not allowed.
+        M::Fn("may", 1, |vm, _, args| {
+            let what = text(vm, args, 0)?;
+            Ok(Value::Bool(may(vm, &what)))
         }),
         // What there are rules for: all (0) or what may be used (1), in this
         // document or a frame.

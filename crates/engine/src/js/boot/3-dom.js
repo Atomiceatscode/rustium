@@ -128,7 +128,7 @@ fill(Document, {
     if (N.isAlone()) refuse('Refused to execute request in a credentialless frame.');
     if (!global.isSecureContext) refuse('May not be used in an insecure context.');
     if (origin() === 'null') refuse('Cannot be used by opaque origins.');
-    if (!N.allows('storage-access')) refuse('Permission denied by the permissions policy.');
+    if (!N.may('storage-access')) refuse('Permission denied by the permissions policy.');
   },
   startViewTransition(callbackOptions = {}) { if (!(this instanceof Document)) throw new TypeError('Illegal invocation'); return lazily(9).start(this, null, "Failed to execute 'startViewTransition' on 'Document'", callbackOptions); },
   get activeViewTransition() { return isPage(this) && N.anim('moves') ? lazily(9).activeOf(null) : null; },

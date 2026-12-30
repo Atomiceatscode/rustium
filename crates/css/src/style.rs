@@ -1238,6 +1238,24 @@ impl ComputedStyle {
         Rc::make_mut(&mut self.text)
     }
 
+    /// Whether the text looks different in another style, but only in ways that
+    /// matter to nobody before it is painted.
+    pub fn recolors(&self, o: &ComputedStyle) -> bool {
+        let (a, b) = (&self.text, &o.text);
+        if Rc::ptr_eq(a, b) || (a.color, a.visible, a.cursor, a.pointer_events, a.no_select) == (b.color, b.visible, b.cursor, b.pointer_events, b.no_select) {
+            return false;
+        }
+        // The color of these is written down with the lines, the borders or
+        // the marker.
+        let noted = |s: &ComputedStyle| {
+            s.text_decoration.any() || s.text.border_collapse || s.is_list_item() && s.text.list_style_type != ListStyle::None || s.raw("text-emphasis-style").is_some()
+        };
+        !noted(self) && !noted(o) && !a.collapsed && {
+            let t = TextStyle { color: b.color, visible: b.visible, cursor: b.cursor, pointer_events: b.pointer_events, no_select: b.no_select, ..(**a).clone() };
+            t == **b
+        }
+    }
+
     /// Whether another style differs only in ways that leave the layout alone.
     pub fn paints_only(&self, o: &ComputedStyle) -> bool {
         let s = ComputedStyle {
@@ -1259,6 +1277,7 @@ impl ComputedStyle {
             outline_offset: o.outline_offset,
             text_decoration_color: o.text_decoration_color,
             raw: o.raw.clone(),
+            text: if self.recolors(o) { o.text.clone() } else { self.text.clone() },
             ..self.clone()
         };
         // Of the properties without a field, only these leave boxes alone.

@@ -119,7 +119,7 @@ The [roadmap](docs/ROADMAP.md) says what comes next.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/conformance-dark.svg">
-  <img alt="Bar chart of the share of conformance tests passed in each area. From 100% for URL and HTML parsing to 82.5% for WebSocket." src="docs/assets/conformance-light.svg">
+  <img alt="Bar chart of the share of conformance tests passed in each area. From 100% for URL and HTML parsing to 82.6% for WebSocket." src="docs/assets/conformance-light.svg">
 </picture>
 
 The numbers come from [web-platform-tests](https://github.com/web-platform-tests/wpt), [test262](https://github.com/tc39/test262) and [html5lib-tests](https://github.com/html5lib/html5lib-tests). [All results](docs/CONFORMANCE.md) lists every area and explains what is counted and what is left out. Only some areas include picture comparison tests so far.
@@ -145,13 +145,13 @@ flowchart LR
 
 | Crate | Lines | What it does |
 | --- | ---: | --- |
-| [`engine`](crates/engine) | 92,200 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
-| [`js`](crates/js) | 51,400 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
+| [`engine`](crates/engine) | 92,500 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
+| [`js`](crates/js) | 51,700 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
 | [`css`](crates/css) | 30,300 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
 | [`layout`](crates/layout) | 19,600 | Boxes, formatting contexts, line breaking, fonts |
 | [`paint`](crates/paint) | 13,900 | Rasterizer, compositing, canvas 2D, SVG |
 | [`media`](crates/media) | 10,600 | Containers, codecs, cameras, microphones and other devices |
-| [`net`](crates/net) | 9,900 | HTTP/1.1 to HTTP/3, TLS, cookies, caches, WebSocket, WebTransport |
+| [`net`](crates/net) | 10,000 | HTTP/1.1 to HTTP/3, TLS, cookies, caches, WebSocket, WebTransport |
 | [`html`](crates/html) | 6,700 | Tokenizer, tree construction, XML |
 | [`gl`](crates/gl) | 4,900 | WebGL: the shader translator and its state |
 | [`rtc`](crates/rtc) | 4,100 | WebRTC: ICE, DTLS, SCTP, RTP and congestion control |

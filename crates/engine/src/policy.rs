@@ -28,6 +28,10 @@ pub(crate) struct Rules {
     /// The `Refresh` header.
     pub refresh: Option<String>,
     pub features: crate::features::Features,
+    /// What it would not be allowed to use, which is only reported.
+    pub features_watch: crate::features::Features,
+    /// What the page has asked to be told about the browser.
+    pub hints: Vec<&'static str>,
     /// Whether it is within or belongs to something that is not secure.
     pub insecure: bool,
     /// For the worker of a page: which agents it could share memory with.
@@ -104,6 +108,8 @@ impl Rules {
         rules.groups = r.headers.all("report-to").unwrap_or_default();
         rules.links = r.headers.all("link").unwrap_or_default();
         rules.features = r.headers.all("permissions-policy").map(|p| crate::features::Features::of_header(&p)).unwrap_or_default();
+        rules.features_watch = r.headers.all("permissions-policy-report-only").map(|p| crate::features::Features::of_header(&p)).unwrap_or_default();
+        rules.hints = r.headers.get(":hints").map(crate::hints::named).unwrap_or_default();
         for (name, report_only) in [("integrity-policy", false), ("integrity-policy-report-only", true)] {
             rules.integrity.extend(r.headers.all(name).and_then(|t| IntegrityPolicy::parse(&t)).map(|p| (p, report_only)));
         }
@@ -217,6 +223,8 @@ pub(crate) struct Asker {
     pub what: Option<Use>,
     /// The destination, if that does not say it all.
     pub dest: Option<&'static str>,
+    /// How wide a picture will be.
+    pub width: Option<f32>,
 }
 
 /// Something that a policy has forbidden, or would have.

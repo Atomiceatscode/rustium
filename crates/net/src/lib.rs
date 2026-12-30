@@ -8,7 +8,7 @@
 pub mod blobs;
 mod cache;
 mod checks;
-pub use checks::{demand, Embed, Place};
+pub use checks::{demand, hint_names, is_wild_for, Embed, Hint, Place};
 pub mod coding;
 mod cookies;
 pub use cookies::{is_suffix as is_public_suffix, may_relax, same_site, site};
@@ -44,7 +44,7 @@ use rustium_url::Url;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -354,6 +354,8 @@ pub struct Client {
     /// What the sites that ask who we are were told.
     logins: Mutex<Vec<(Origin, String, String)>>,
     hsts: Mutex<Hsts>,
+    /// What sites have asked to be told about the browser.
+    hints: Mutex<HashMap<String, Vec<String>>>,
     /// What is being asked for again while the old answer is in use.
     renewing: Mutex<HashSet<disk::Key>>,
     /// This client, for threads of its own.
@@ -434,7 +436,7 @@ impl Client {
             .with_root_certificates(roots)
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Client { pool: Pool::new(tls), cookies: Mutex::default(), cache: Mutex::default(), logins: Mutex::default(), hsts: Mutex::default(), renewing: Mutex::default(), me: OnceLock::new(), saved: OnceLock::new(), far: rustium_gate::gate().cloned() }
+        Client { pool: Pool::new(tls), cookies: Mutex::default(), cache: Mutex::default(), logins: Mutex::default(), hsts: Mutex::default(), hints: Mutex::default(), renewing: Mutex::default(), me: OnceLock::new(), saved: OnceLock::new(), far: rustium_gate::gate().cloned() }
     }
 
     /// What `document.cookie` shows for a page.
@@ -537,8 +539,37 @@ impl Client {
         let mut request = request.clone();
         checks::before(url, &mut request)?;
         let mut r = self.exchange_as(url, &request)?;
+        if checks::is_top(&request) && is_trustworthy(url) {
+            let site = url.origin();
+            let list = |r: &Response, n: &str| r.headers.all(n).map(|l| hint_names(&l));
+            let before = self.asked(url);
+            let forgets = r.headers.all("clear-site-data").is_some_and(|v| forgets_hints(&v));
+            let over = request.place.hints.iter().any(|h| h.0 == ":again" && h.1 == site);
+            r.headers.0.retain(|h| !h.0.starts_with(':'));
+            if let Some(l) = list(&r, "accept-ch").filter(|_| !forgets) {
+                // Something without which the page would come out wrong is told
+                // in a second try.
+                let urgent = list(&r, "critical-ch").unwrap_or_default();
+                let missing = urgent.iter().any(|h| l.contains(h) && !before.contains(h) && request.place.hints.iter().any(|x| x.0 == *h));
+                lock(&self.hints).insert(site, l);
+                if missing && !over && matches!(request.method.as_str(), "GET" | "HEAD") {
+                    let again = Request { cache: if request.cache == CacheMode::Default { CacheMode::NoCache } else { request.cache }, ..request.clone() };
+                    r = self.exchange_as(url, &again)?;
+                    if let Some(l) = list(&r, "accept-ch") {
+                        lock(&self.hints).insert(url.origin(), l);
+                    }
+                    r.headers.0.retain(|h| !h.0.starts_with(':'));
+                    r.headers.0.push((":again".into(), String::new()));
+                }
+            }
+            r.headers.0.push((":hints".into(), self.asked(url).join(",")));
+        }
         checks::after(url, &request, &mut r)?;
         Ok(r)
+    }
+    /// What a site has asked to be told.
+    fn asked(&self, url: &Url) -> Vec<String> {
+        lock(&self.hints).get(&url.origin()).cloned().unwrap_or_default()
     }
     /// One request and response with the name and password of the address, or
     /// those that the site got before.
@@ -670,6 +701,9 @@ impl Client {
             if clears(&v, "cookies") {
                 lock(&self.cookies).clear_site(url, &spot(url, request));
             }
+            if forgets_hints(&v) {
+                lock(&self.hints).remove(&url.origin());
+            }
             cleared = clears(&v, "cache");
             if cleared {
                 lock(&self.cache).clear(&url.origin());
@@ -798,6 +832,10 @@ impl Client {
     /// The header fields that do not depend on the version of HTTP.
     fn fields(&self, url: &Url, r: &Request, from: From) -> Fields {
         let mut fields = Fields::new();
+        let asked = if checks::is_top(r) { self.asked(url) } else { Vec::new() };
+        for (n, v) in checks::hints(url, r, &asked) {
+            fields.push((n.into(), v));
+        }
         let mut add = |name: &str, value: &str| {
             // Values never contain line breaks, which would split the request.
             if !value.contains(['\r', '\n', '\0']) && !name.contains(['\r', '\n', ':', ' ', '\0']) && !name.is_empty() {
@@ -976,6 +1014,10 @@ fn origin(url: &Url) -> Result<Origin, Error> {
 /// The address that a redirect leads to. The request becomes what is sent
 /// there.
 pub fn redirect(url: &Url, request: &mut Request, r: &Response) -> Result<Url, Error> {
+    // A page of a site is only started over once.
+    if r.headers.get(":again").is_some() {
+        request.place.hints.push((":again".into(), url.origin(), Vec::new()));
+    }
     // Header bytes outside ASCII are read as UTF-8 where possible.
     let mut next = url.join(r.headers.get("location").unwrap_or_default()).map_err(|_| Error::BadUrl)?;
     if !matches!(next.scheme.as_str(), "http" | "https") {
@@ -1218,6 +1260,14 @@ fn partition(url: &Url, r: &Request) -> String {
     top.map_or(frame.clone(), |t| format!("{t} {frame}"))
 }
 /// Whether a `Clear-Site-Data` header names something.
+fn forgets_hints(header: &str) -> bool {
+    ["cookies", "cache", "clientHints"].iter().any(|w| clears(header, w))
+}
+/// The names that the browser goes by, for `Sec-CH-UA`.
+fn brands() -> String {
+    let version = USER_AGENT.rsplit_once("Rustium/").map_or("1", |v| v.1);
+    format!("\"Rustium\";v=\"{}\", \"Not(A:Brand\";v=\"99\"", version.split('.').next().unwrap_or(version))
+}
 pub fn clears(header: &str, what: &str) -> bool {
     header.split(',').any(|p| p.trim().strip_prefix('"').and_then(|p| p.strip_suffix('"')).is_some_and(|p| p == what || p == "*"))
 }

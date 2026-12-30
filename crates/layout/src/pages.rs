@@ -267,7 +267,12 @@ impl Pager {
         if let Some(lines) = f.lines.as_deref() {
             let n = lines.len() - 1;
             let (orphans, widows) = least_lines(&f.style);
-            let least = if n < orphans + widows { n } else { orphans };
+            // Columns grow for lines that cannot be divided well, but if they
+            // don't, too few may come after.
+            if n <= widows && lines[n] > self.height + EPS {
+                self.over.set(true);
+            }
+            let least = orphans.min(n);
             // More lines than fit are not kept together.
             let k = (1..=least).rev().find(|&k| lines[k] <= self.height + EPS).unwrap_or(1.min(n));
             if k < least {
@@ -698,10 +703,13 @@ impl Pager {
             if natural || low > self.limit(top) + EPS && !self.at_start(top) && self.seen(top) {
                 let mut k = i;
                 if n - k < widows {
-                    k = n.saturating_sub(widows);
-                }
-                if k < from + if from == 0 { orphans } else { 1 } {
-                    k = i;
+                    // Those before the break matter more.
+                    let early = n.saturating_sub(widows);
+                    if from == 0 {
+                        k = k.min(early.max(orphans));
+                    } else if early > from {
+                        k = early;
+                    }
                 }
                 if i > 0 {
                     self.uses(next);

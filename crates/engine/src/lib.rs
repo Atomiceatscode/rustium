@@ -44,6 +44,7 @@ mod service;
 mod sheets;
 mod timelines;
 mod triggers;
+mod hints;
 mod transition;
 mod validity;
 mod policy;

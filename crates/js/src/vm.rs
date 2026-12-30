@@ -1846,6 +1846,8 @@ impl Vm {
         let was_handled = std::mem::replace(&mut d.handled, true);
         let (state, value) = (d.state, d.value);
         if state == PromiseState::Pending {
+            // There is hardly ever a second one.
+            d.reactions.reserve_exact(d.reactions.is_empty() as usize);
             d.reactions.push(r);
             return;
         }
@@ -1887,7 +1889,9 @@ impl Vm {
     pub fn promise_for(&mut self, v: Value) -> Res<ObjId> {
         if let Value::Obj(o) = v {
             if self.promise(o).is_some() {
-                let c = self.get(o, a::CONSTRUCTOR)?;
+                // Few have properties of their own, so that is not looked for.
+                let from = if self.heap[o].slots.is_empty() { self.proto_of(o).unwrap_or(o) } else { o };
+                let c = self.get_with(from, a::CONSTRUCTOR.into(), v)?;
                 if matches!(c, Value::Obj(c) if c == self.p(P::PromiseCtor)) {
                     return Ok(o);
                 }
@@ -1932,9 +1936,12 @@ impl Vm {
             }
             Job::React(r, state, v) => {
                 self.keep(v);
-                let mut all = Vec::new();
-                self.heap.each_in_reaction(&r, &mut |v| all.push(v));
-                all.into_iter().for_each(|v| self.keep(v));
+                let (mut all, mut n) = ([Value::Undefined; 8], 0);
+                self.heap.each_in_reaction(&r, &mut |v| {
+                    all[n] = v;
+                    n += 1;
+                });
+                all[..n].iter().for_each(|&v| self.keep(v));
                 self.react(r, state, v);
             }
         }
@@ -1996,13 +2003,16 @@ impl Vm {
     /// frame does not have one.
     pub(crate) fn suspend(&mut self, pc: usize, dst: u16, wait: Wait) -> ObjId {
         let Some(f) = self.frames.pop() else { return self.global };
-        let regs = self.stack[f.base - 2..f.base + f.code.nregs as usize].to_vec();
+        let range = f.base - 2..f.base + f.code.nregs as usize;
         let tries = self.tries.split_off(f.tries);
-        self.heap.allocated += regs.len() * 16;
+        self.heap.allocated += range.len() * 16;
         let state = GenState::Suspended;
         if let Some(id) = f.coroutine {
-            if let Some(c) = self.coroutine(id) {
-                (c.state, c.pc, c.regs, c.env, c.tries) = (state, pc, regs, f.env, tries);
+            if let Kind::Coroutine(c) = &mut self.heap[id].kind {
+                // The room is still there from the last time.
+                c.regs.clear();
+                c.regs.extend_from_slice(&self.stack[range]);
+                (c.state, c.pc, c.env, c.tries) = (state, pc, f.env, tries);
                 (c.dst, c.wait) = (dst, wait);
             }
             return id;
@@ -2012,7 +2022,7 @@ impl Vm {
             state: if wait == Wait::Start { GenState::Start } else { state },
             code: Some(f.code.clone()),
             pc,
-            regs,
+            regs: self.stack[range].to_vec(),
             env: f.env,
             func: f.func,
             new_target: f.new_target,
@@ -2065,6 +2075,10 @@ impl Vm {
         }
         self.stack[at..at + regs.len()].copy_from_slice(&regs);
         self.top = at + regs.len();
+        if let Some(c) = self.coroutine(id) {
+            c.regs = regs;
+            c.regs.clear();
+        }
         self.tries.extend(entries);
         let base = at + 2;
         let saved = (self.callee, self.new_target, self.pc);

@@ -414,6 +414,14 @@ impl Vm {
                         let v = tri!(self.to_string(r!(s)));
                         set!(d, Value::Str(v));
                     }
+                    Op::ToPart { s, template } => {
+                        let v = tri!(self.to_part(r!(s), template));
+                        set!(s, v);
+                    }
+                    Op::Join { d, i, f } => {
+                        let v = tri!(self.join_parts(&code.joins[i as usize], base + f as usize));
+                        set!(d, v);
+                    }
                     Op::ToKey { d, s } => match r!(s) {
                         v @ (Value::Str(_) | Value::Num(_) | Value::Sym(_)) => set!(d, v),
                         v => {

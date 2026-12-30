@@ -10,7 +10,7 @@ const OPEN = 'PushManager PushSubscription PushSubscriptionOptions SyncManager P
 const { read, REQUIRED, str, flag, uint, among, dbl, event, shapes } = T.makers();
 const out = {}, callable = (f) => typeof f === 'function', frozen = (l) => Object.freeze([...l]);
 const active = () => N.isActive();
-const allowed = (feature, how) => { if (!N.allows(feature)) throw error('SecurityError', `${how}: Access to the feature "${feature}" is disallowed by permissions policy.`); };
+const allowed = (feature, how) => { if (!N.may(feature)) throw error('SecurityError', `${how}: Access to the feature "${feature}" is disallowed by permissions policy.`); };
 const gesture = (how) => { if (N.activation() < 2) throw error('SecurityError', `${how}: Must be handling a user gesture to show a permission request.`); };
 /** Something that the constructor of an event needs. */
 const of = (make, name) => (v) => { if (!make().is(v)) throw new TypeError(`Failed to convert value to '${name}'.`); return v; };
@@ -176,7 +176,7 @@ PressureObserver | new(1 observe{1 unobserve(1 disconnect( takeRecords( .knownSo
         SOURCE(source);
         const { sampleInterval } = read(options, 'PressureObserverOptions', [['sampleInterval', number(4294967295, 'sampleInterval'), 0]]);
         if (!active()) throw error('NotSupportedError', `${how}: Execution context is detached.`);
-        if (!N.allows('compute-pressure')) throw error('NotAllowedError', `${how}: Access to the feature "compute-pressure" is disallowed by permissions policy.`);
+        if (!N.may('compute-pressure')) throw error('NotAllowedError', `${how}: Access to the feature "compute-pressure" is disallowed by permissions policy.`);
         s.own = { on: false, interval: sampleInterval, last: s.own.on ? s.own.last : undefined };
         return new Promise((yes, no) => {
           s.waits.push(no);

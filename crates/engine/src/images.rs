@@ -31,6 +31,12 @@ pub fn select(doc: &Document, img: NodeId, vp: &Viewport, auto: Option<f32>, the
     }
     pick(e.attr("srcset").unwrap_or(""), e.attr("sizes").unwrap_or(""), e.attr("src"), vp, auto, there)
 }
+/// The width that `sizes` promises for what is shown.
+pub fn promised(doc: &Document, img: NodeId, vp: &Viewport, auto: Option<f32>) -> Option<f32> {
+    let own = || doc.attr(img, "sizes");
+    let sizes = source_of(doc, img, vp).and_then(|s| doc.attr(s, "sizes")).or_else(own)?;
+    Some(slot_width(sizes, vp, auto))
+}
 /// The `<source>` element whose image is shown.
 pub fn source_of(doc: &Document, img: NodeId, vp: &Viewport) -> Option<NodeId> {
     let picture = doc.parent(img).filter(|&p| doc.is_html(p, "picture"))?;

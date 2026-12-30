@@ -291,7 +291,7 @@ if (N.isPage()) {
   } else { delete global.Clipboard; }
   extend(Navigator.prototype, { getGamepads() {
     isNavigator(this);
-    if (!N.allows('gamepad')) throw error('SecurityError', "Failed to execute 'getGamepads' on 'Navigator': Access to the feature \"gamepad\" is disallowed by permissions policy.");
+    if (!N.may('gamepad')) throw error('SecurityError', "Failed to execute 'getGamepads' on 'Navigator': Access to the feature \"gamepad\" is disallowed by permissions policy.");
     return devicePart().getGamepads();
   } });
   register('padsWanted', () => { if (N.allows('gamepad')) devicePart().watchPads(); });

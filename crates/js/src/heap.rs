@@ -1108,6 +1108,8 @@ struct Marks {
     weak: Vec<ObjId>,
     /// Objects that can change without notice.
     restless: Vec<ObjId>,
+    /// Strings that were found and may consist of others.
+    strings: Vec<StrId>,
 }
 
 pub struct Heap {
@@ -1633,6 +1635,7 @@ impl Heap {
         }
         let finalized = self.weak_references(&mut m, &mut gray);
         self.revive(retired, &mut m, &mut gray);
+        self.trace_strings(&mut m);
         for o in touched {
             self.objs[o.i()].old = m.objs[o.i()];
         }
@@ -1655,6 +1658,24 @@ impl Heap {
         self.allocated = 0;
         self.threshold = NURSERY;
         finalized
+    }
+
+    /// Marks the parts of strings that were put together.
+    fn trace_strings(&self, m: &mut Marks) {
+        let mut todo = std::mem::take(&mut m.strings);
+        let mut parts: Vec<StrId> = Vec::new();
+        while !todo.is_empty() {
+            for i in 0..todo.len() {
+                if let Some(s) = todo.get(i + 12) {
+                    fetch(self.strs.as_ptr().wrapping_add(s.i()));
+                }
+                let StrData::Rope(a, b, _) = self.strs[todo[i].i()].data else { continue };
+                parts.extend([a, b].into_iter().filter(|s| !std::mem::replace(&mut m.strs[s.i()], true)));
+            }
+            todo.clear();
+            std::mem::swap(&mut todo, &mut parts);
+        }
+        m.strings = todo;
     }
 
     /// Marks what retired realms need that turned out to be in use.
@@ -1690,17 +1711,8 @@ impl Heap {
                 }
             }
             Value::Str(s) => {
-                if std::mem::replace(&mut m.strs[s.i()], true) {
-                    return;
-                }
-                let StrData::Rope(a, b, _) = self.strs[s.i()].data else { return };
-                let mut todo = vec![a, b];
-                while let Some(s) = todo.pop() {
-                    if !std::mem::replace(&mut m.strs[s.i()], true) {
-                        if let StrData::Rope(a, b, _) = self.strs[s.i()].data {
-                            todo.extend([a, b]);
-                        }
-                    }
+                if !std::mem::replace(&mut m.strs[s.i()], true) {
+                    m.strings.push(s);
                 }
             }
             Value::Big(b) => m.bigs[b.i()] = true,
@@ -1793,7 +1805,33 @@ impl Heap {
     }
 
     fn trace(&self, m: &mut Marks, gray: &mut Vec<ObjId>) {
-        while let Some(id) = gray.pop() {
+        // Most of the time would go into waiting for the memory. So what is
+        // to come is asked for some steps ahead: first an object, and then
+        // what belongs to it.
+        const AHEAD: usize = 8;
+        let mut ring = [ObjId(u32::MAX); AHEAD];
+        let (mut at, mut held) = (0, 0);
+        loop {
+            let next = gray.pop();
+            if let Some(n) = next {
+                let p = self.objs.as_ptr().wrapping_add(n.i());
+                fetch(p);
+                held += 1;
+            } else if held == 0 {
+                break;
+            }
+            let id = std::mem::replace(&mut ring[at % AHEAD], next.unwrap_or(ObjId(u32::MAX)));
+            at += 1;
+            if let Some(o) = self.objs.get(ring[(at + AHEAD / 2) % AHEAD].i()) {
+                fetch(o.slots.as_ptr());
+                if let Elems::Dense(l) = &o.elems {
+                    fetch(l.as_ptr());
+                }
+            }
+            if id.0 == u32::MAX {
+                continue;
+            }
+            held -= 1;
             let o = &self.objs[id.i()];
             m.now = id.0;
             if o.shape.0 == 0 {
@@ -2052,10 +2090,12 @@ impl Heap {
         self.free_envs.young(self.envs.len());
         self.free_bigs.young(self.bigs.len());
         let mut dead = Vec::new();
+        let mut shapes = vec![false; self.shapes.list.0.len()];
         for i in (0..self.objs.len()).rev() {
             let o = &mut self.objs[i];
             if m.objs[i] {
                 o.old = true;
+                shapes[o.shape.i()] = true;
                 Self::tidy(o);
                 live += Self::weigh_obj(o);
             } else if !matches!(o.kind, Kind::Free) {
@@ -2092,7 +2132,7 @@ impl Heap {
         self.free_bigs.free(dead.drain(..));
         // An object index can be used again, so its shape must not survive.
         self.shapes.roots.retain(|p, _| p.is_none_or(|p| m.objs[p.i()]));
-        self.shapes.sweep(self.objs.iter().map(|o| o.shape));
+        self.shapes.sweep(shapes.iter().enumerate().filter(|s| *s.1).map(|s| ShapeId(s.0 as u32)));
         (self.settled, self.grown, self.passed, self.full) = (live, 0, 0, false);
     }
 

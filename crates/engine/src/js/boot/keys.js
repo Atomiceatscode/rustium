@@ -231,7 +231,7 @@ out.request = async (system, configurations) => {
   const l = sequence(configurations).map(configuration);
   const no = (name, why) => error(name, `Failed to execute 'requestMediaKeySystemAccess' on 'Navigator': ${why}`);
   if (!N.isActive()) throw no('InvalidStateError', 'The document is not fully active.');
-  if (!N.allows('encrypted-media')) throw no('SecurityError', 'Encrypted media is disallowed by permissions policy.');
+  if (!N.may('encrypted-media')) throw no('SecurityError', 'Encrypted media is disallowed by permissions policy.');
   if (system === '') throw new TypeError("Failed to execute 'requestMediaKeySystemAccess' on 'Navigator': The keySystem parameter is empty.");
   if (!l.length) throw new TypeError("Failed to execute 'requestMediaKeySystemAccess' on 'Navigator': The supportedConfigurations parameter is empty.");
   await new Promise(later);

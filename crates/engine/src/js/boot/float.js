@@ -39,7 +39,7 @@ out.video = null;
 out.enabled = () => N.isActive() && N.mayFloat() && N.allows('picture-in-picture');
 out.request = async (e) => {
   if (!N.isActive()) throw refuse('InvalidStateError', 'The document is not fully active.');
-  if (!N.allows('picture-in-picture')) throw refuse('SecurityError', 'Access to the feature "picture-in-picture" is disallowed by permissions policy.');
+  if (!N.may('picture-in-picture')) throw refuse('SecurityError', 'Access to the feature "picture-in-picture" is disallowed by permissions policy.');
   if (!N.mayFloat()) throw refuse('NotSupportedError', 'Picture-in-Picture is not available.');
   check(e);
   if (!now) {

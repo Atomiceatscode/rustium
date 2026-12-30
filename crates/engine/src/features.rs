@@ -33,14 +33,8 @@ pub struct List {
 }
 impl List {
     fn has(&self, origin: &str, own: &str) -> bool {
-        self.everyone || self.own && origin == own || self.origins.iter().any(|o| o == origin || wild(o, origin))
+        self.everyone || self.own && origin == own || self.origins.iter().any(|o| o == origin || rustium_net::is_wild_for(o, origin))
     }
-}
-/// Whether something like `https://*.example.com` has an origin.
-fn wild(rule: &str, origin: &str) -> bool {
-    let Some((scheme, rest)) = rule.split_once("://*.") else { return false };
-    let Some(o) = origin.strip_prefix(scheme).and_then(|o| o.strip_prefix("://")) else { return false };
-    o.strip_suffix(rest).is_some_and(|h| h.ends_with('.'))
 }
 fn origin_of(s: &str) -> Option<String> {
     if let Some((scheme, rest)) = s.split_once("://*.") {
@@ -55,6 +49,8 @@ fn origin_of(s: &str) -> Option<String> {
 pub(crate) struct Features {
     /// What the header of the document says.
     declared: Vec<(&'static str, List)>,
+    /// Where reports about them go.
+    to: Vec<(&'static str, String)>,
     /// What the documents around it do not let it use.
     off: Vec<&'static str>,
 }
@@ -91,7 +87,9 @@ impl Features {
             }
             let (name, value) = p.split_once('=').unwrap_or((p, "?1"));
             let ok = name.starts_with(|c: char| c.is_ascii_lowercase() || c == '*') && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-.*".contains(c));
-            let value = parts(value, ';')[0].trim();
+            let mut parts = parts(value, ';').into_iter().map(str::trim);
+            let value = parts.next().unwrap_or("");
+            let to = parts.find_map(|p| p.strip_prefix("report-to=")).map(|t| t.trim_matches('"').to_string());
             let inner = value.strip_prefix('(');
             // The whole header is lost if it is not well-formed.
             if !ok || value.is_empty() || inner.is_some_and(|v| !v.ends_with(')')) {
@@ -113,6 +111,8 @@ impl Features {
             }
             if let Some((name, _)) = all().find(|a| a.0 == name) {
                 f.declared.retain(|d| d.0 != name);
+                f.to.retain(|d| d.0 != name);
+                f.to.extend(to.map(|t| (name, t)));
                 f.declared.push((name, l));
             }
         }
@@ -128,6 +128,10 @@ impl Features {
                 None => open || origin == own,
             }
     }
+    /// Which endpoint hears of what is against the policy.
+    pub fn told(&self, what: &str) -> &str {
+        self.to.iter().find(|t| t.0 == what).map_or("", |t| &t.1)
+    }
     /// The origins that may use something, as pages are told them.
     pub fn list(&self, what: &str, own: &str) -> Vec<String> {
         let Some((what, open)) = all().find(|a| a.0 == what) else { return Vec::new() };
@@ -140,6 +144,38 @@ impl Features {
             None if open => vec!["*".into()],
             None => vec![own.to_string()],
         }
+    }
+    /// Lets more origins use something.
+    pub fn delegate(&mut self, what: &'static str, origins: std::str::SplitAsciiWhitespace) {
+        let open = all().any(|a| a.0 == what && a.1);
+        let i = self.declared.iter().position(|d| d.0 == what).unwrap_or_else(|| {
+            self.declared.push((what, List { own: true, everyone: open, ..Default::default() }));
+            self.declared.len() - 1
+        });
+        for o in origins {
+            self.declared[i].1.everyone |= o == "*";
+            self.declared[i].1.origins.extend(origin_of(o));
+        }
+    }
+    /// The origins that may use something in a frame of the document.
+    pub fn list_within(&self, what: &str, own: &str, frame: &Frame) -> Vec<String> {
+        if !self.allows(what, own, own) {
+            return Vec::new();
+        }
+        let Some((what, _)) = all().find(|a| a.0 == what) else { return Vec::new() };
+        let mut l = match frame.rules.iter().find(|r| r.0 == what) {
+            Some((_, l)) if l.everyone => vec!["*".to_string()],
+            Some((_, l)) => l.own.then(|| own.to_string()).into_iter().chain(l.origins.iter().cloned()).chain(frame.src.clone().filter(|_| l.src)).collect(),
+            // Whom the header names gets it in frames as well.
+            None => self.list(what, own),
+        };
+        if let Some((_, d)) = self.declared.iter().find(|d| d.0 == what && !d.1.everyone) {
+            match l.iter().any(|o| o == "*") {
+                true => l = self.list(what, own),
+                false => l.retain(|o| d.has(o, own)),
+            }
+        }
+        l
     }
     /// Takes away what the document around does not hand on to a frame that
     /// has the origin `inner`.
@@ -177,6 +213,10 @@ pub(crate) struct Frame {
     src: Option<String>,
 }
 impl Frame {
+    /// What it would like to use.
+    pub fn wishes(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.rules.iter().filter(|r| r.1 != List::default()).map(|r| r.0)
+    }
     pub fn new(allow: Option<&str>, fullscreen: bool, src: Option<String>) -> Frame {
         let mut f = Frame { rules: Vec::new(), src };
         // Commas make several policies of it, of which the first counts.

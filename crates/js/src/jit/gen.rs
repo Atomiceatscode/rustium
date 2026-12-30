@@ -1969,6 +1969,18 @@ impl Gen<'_> {
                 self.set_num(d, 0);
             }
             Op::TypeIs { d, s, t, not } => self.choose(d, not, |g, yes, no| g.type_is(s, t, yes, no)),
+            Op::ToPart { s, .. } => {
+                if !self.known.has(s) {
+                    let slow = self.slow();
+                    let end = self.asm.label();
+                    self.asm.load(RAX, tag(s));
+                    self.asm.alu_int(CMP, false, RAX, STR);
+                    self.asm.jcc(Cc::E, end);
+                    self.asm.alu_int(CMP, false, RAX, NUM);
+                    self.asm.jcc(Cc::NE, slow);
+                    self.asm.bind(end);
+                }
+            }
             Op::Not { d, s } => self.choose(d, true, |g, yes, no| g.truth(s, yes, no)),
 
             Op::Jump { to } => self.asm.jmp(self.places[to as usize]),

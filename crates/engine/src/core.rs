@@ -335,7 +335,7 @@ pub(crate) struct Coming {
 fn brings_policy(e: &Element) -> bool {
     e.attr("content").is_some()
         && (e.attr("name").is_some_and(|m| m.eq_ignore_ascii_case("referrer"))
-            || e.attr("http-equiv").is_some_and(|h| h.eq_ignore_ascii_case("content-security-policy")))
+            || e.attr("http-equiv").is_some_and(|h| ["content-security-policy", "accept-ch", "delegate-ch"].iter().any(|w| h.eq_ignore_ascii_case(w))))
 }
 /// What policies want to know about an element.
 fn asker_from(e: &Element, node: Option<NodeId>, parser_inserted: bool) -> Asker {
@@ -345,7 +345,7 @@ fn asker_from(e: &Element, node: Option<NodeId>, parser_inserted: bool) -> Asker
     if e.attrs.iter().any(|a| odd(&a.name) || odd(&a.value)) {
         nonce.clear();
     }
-    Asker { node, nonce, parser_inserted, integrity: e.attr("integrity").unwrap_or("").to_string(), what: None, dest: None }
+    Asker { node, nonce, parser_inserted, integrity: e.attr("integrity").unwrap_or("").to_string(), ..Default::default() }
 }
 /// A script or style sheet requested before the parser got to it.
 pub(crate) enum Preload {
@@ -1139,14 +1139,19 @@ impl Core {
     pub(crate) fn place_within(&self, frame: NodeId, doc: &Document) -> Place {
         let ring = self.ring_of(frame, doc);
         // Frames without credentials may show whatever others can get as well.
-        let place = self.placed(ring);
+        let mut place = self.placed(ring);
+        let src = doc.attr(frame, "src").and_then(|s| self.base.join(s.trim()).ok()).map(|u| u.origin());
+        let rules = crate::features::Frame::new(doc.attr(frame, "allow"), false, src);
+        // What has no origin of its own is not told anything.
+        let apart = doc.attr(frame, "sandbox").is_some_and(|s| !s.split_ascii_whitespace().any(|w| w.eq_ignore_ascii_case("allow-same-origin")));
+        place.hints = if apart { Vec::new() } else { self.hints(|f| self.rules.features.list_within(f, &self.origin, &rules)) };
         if place.is_free() { Place { embed: rustium_net::Embed::Any, watch: rustium_net::Embed::Any, ..place } } else { place }
     }
     fn placed(&self, around: Vec<String>) -> Place {
         let safe = |s: &str| s.starts_with("https:");
         let creator = self.creator.as_ref().filter(|_| !matches!(self.url.scheme.as_str(), "http" | "https"));
         let strict = safe(&self.origin) || self.url.scheme == "https" || creator.is_some_and(|c| c.scheme == "https") || self.around.iter().any(|s| safe(s));
-        Place { around, strict: strict || self.strict, upgrade: policy::upgrades(&self.rules), embed: self.rules.embed, watch: self.rules.watch }
+        Place { around, strict: strict || self.strict, upgrade: policy::upgrades(&self.rules), embed: self.rules.embed, watch: self.rules.watch, hints: self.hints(|f| self.rules.features.list(f, &self.origin)) }
     }
     /// The sites around a document that is in this one.
     pub(crate) fn ring(&self) -> Vec<String> {
@@ -1259,6 +1264,11 @@ impl Core {
             let in_head = self.doc.parent(n).is_some_and(|p| self.doc.is_html(p, "head"));
             if in_head {
                 self.rules.csp.extend(Csp::of_meta(content, Some(&self.source_url())));
+            }
+        } else if let Some(how) = e.attr("http-equiv").filter(|h| h.eq_ignore_ascii_case("accept-ch") || h.eq_ignore_ascii_case("delegate-ch")) {
+            let (how, content) = (how.to_string(), content.to_string());
+            if self.js.depth == 0 && self.doc.parent(n).is_some_and(|p| self.doc.is_html(p, "head")) {
+                self.read_hints(&how, &content);
             }
         }
     }
@@ -1388,7 +1398,7 @@ impl Core {
             }
         }
         // Pages are asked for in the same way ahead.
-        let accept = if asker.what.is_none() && matches!(&kind, Kind::Preload(k) if k.starts_with("prefetch:")) { "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" } else { accept };
+        let accept = if asker.what.is_none() && matches!(&kind, Kind::Preload(k) if k.starts_with("prefetch:")) { "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8" } else { accept };
         let mut request = Request {
             headers: vec![("Accept".into(), accept.into())],
             referrer: Some(script.or(from.as_ref().map(|f| f.0.clone())).unwrap_or_else(|| self.source_url())),
@@ -1401,6 +1411,10 @@ impl Core {
         };
         for (k, v) in [("Sec-Fetch-Dest", dest), ("Sec-Fetch-Mode", if by_cors { "cors" } else { "no-cors" })] {
             request.headers.push((k.into(), v.into()));
+        }
+        if let Some(w) = asker.width {
+            let list = |f: &str| self.rules.features.list(f, &self.origin);
+            request.place.hints.extend(self.width_hints(w, list));
         }
         let other = url.origin() != self.origin;
         if cors != Cors::No && other && matches!(url.scheme.as_str(), "http" | "https") {
@@ -1423,7 +1437,13 @@ impl Core {
 
     /// Requests an image for an element.
     pub(crate) fn ask_for_image(&mut self, n: NodeId, policy: Option<ReferrerPolicy>, key: &str) {
-        self.asker = Asker { node: Some(n), ..Default::default() };
+        let width = if self.rules.hints.iter().any(|h| h.ends_with("width")) {
+            let auto = self.wanted(n).and_then(|w| w.width);
+            images::promised(&self.doc, n, &self.viewport, auto)
+        } else {
+            None
+        };
+        self.asker = Asker { node: Some(n), width, ..Default::default() };
         self.asker_policy = policy;
         self.request_image(key);
         (self.asker, self.asker_policy) = Default::default();
@@ -1451,7 +1471,7 @@ impl Core {
         }
         let waiting = self.images.remove(key).map(|i| i.waiting).unwrap_or_default();
         self.images.insert(key.to_string(), ImageState { cors, waiting, ..Default::default() });
-        let accept = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
+        let accept = "image/jxl,image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
         let sent = self.resolve(crate::pictures::address(key)).is_ok_and(|url| self.request_as(Kind::Image(key.to_string()), url, accept, cors));
         if !sent {
             self.image_done(key, false);
@@ -1911,6 +1931,9 @@ impl Core {
         let v = Viewport { no_script: !self.scripting, ..v };
         if v != self.viewport {
             self.viewport = v;
+            if self.around.is_empty() {
+                crate::hints::note_window(&self.viewport);
+            }
             self.refitted = true;
             self.dirty = Dirty::Sheets;
         }
@@ -2040,16 +2063,15 @@ impl Core {
     }
     /// Gives the boxes other styles that differ only in how they are painted,
     /// unless some of the boxes cannot be found.
-    fn repaint(&mut self, swaps: HashMap<*const rustium_css::ComputedStyle, Rc<rustium_css::ComputedStyle>>) {
+    fn repaint(&mut self, mut swaps: HashMap<*const rustium_css::ComputedStyle, Rc<rustium_css::ComputedStyle>>) {
         if !swaps.is_empty() {
             if !self.placed.is_empty() || self.zoomed.is_some() || swaps.values().any(|s| s.raw("offset-path").is_some()) {
                 return;
             }
+            let Some(l) = &self.layout else { return };
             let mut found = HashSet::default();
-            if let Some(l) = &self.layout {
-                crate::motion::find_styles(l, &swaps, &mut found);
-            }
-            if found.len() < swaps.len() {
+            crate::motion::find_styles(l, &swaps, &mut found);
+            if found.len() < swaps.len() || !self.kept.follow(&mut swaps) || !crate::motion::is_whole(l, &swaps, None) {
                 return;
             }
             self.kept.swap(&swaps);
@@ -2137,6 +2159,10 @@ impl Core {
         }
         let begin = std::time::Instant::now();
         self.restyle();
+        // Often it turns out that nothing is anywhere else.
+        if self.dirty == Dirty::Clean && self.layout.is_some() && !self.seek_fragment {
+            return;
+        }
         self.collect_fonts(false);
         let styled = begin.elapsed().as_secs_f64() * 1000.0;
         let env = self.env.clone();

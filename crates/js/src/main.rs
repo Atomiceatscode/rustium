@@ -64,6 +64,11 @@ fn new_vm(print: bool, stress: bool) -> Vm {
         }
         Ok(Value::Undefined)
     });
+    vm.method(g, "gc", 0, |vm, _, _| {
+        // Takes place at the next opportunity.
+        vm.heap.ask_for_collection();
+        Ok(Value::Undefined)
+    });
     let console = vm.new_object();
     let k = vm.heap.key("print");
     let print = vm.get(g, k).unwrap_or_default();

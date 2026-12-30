@@ -109,6 +109,7 @@ pub fn compile(f: &Func, unit: &Rc<Unit>, atoms: &mut Atoms, part: Part) -> Resu
         funcs: Vec::new(),
         classes: Vec::new(),
         templates: Vec::new(),
+        joins: Vec::new(),
         regexes: Vec::new(),
         caches: Vec::new(),
         positions: Vec::new(),
@@ -1818,6 +1819,14 @@ impl<'a> Compiler<'a> {
     }
 
     fn template(&mut self, texts: &[Atom], exprs: &[Expr], d: Reg) {
+        if exprs.len() < 40 && texts.len() == exprs.len() + 1 {
+            let f = self.temps(exprs.len() as u16);
+            for (e, r) in exprs.iter().zip(f..) {
+                self.expr_to(e, r);
+                self.part(e, r, true);
+            }
+            return self.join(texts.into(), f, d);
+        }
         let t = self.temps(2);
         self.emit(Op::Str { d: t, a: texts[0] });
         for (i, e) in exprs.iter().enumerate() {
@@ -1837,6 +1846,77 @@ impl<'a> Compiler<'a> {
             }
         }
         self.mov(d, t);
+    }
+
+    /// Makes what came from an expression ready for `join`.
+    fn part(&mut self, e: &Expr, s: Reg, template: bool) {
+        if !matches!(e, Expr::Str(_) | Expr::Num(_) | Expr::Template(_)) {
+            self.emit(Op::ToPart { s, template });
+        }
+    }
+    fn join(&mut self, texts: Box<[Atom]>, f: Reg, d: Reg) {
+        self.code.joins.push(texts);
+        let i = self.code.joins.len() as u32 - 1;
+        self.emit(Op::Join { d, i, f });
+    }
+    /// `"a" + b + "c"` and the like, where it is plain to see that strings are
+    /// put together, is done in one go.
+    fn sum(&mut self, x: &Expr, y: &Expr, pos: u32, d: Reg) -> bool {
+        let mut parts = vec![(y, pos)];
+        let mut first = x;
+        while let Expr::Binary(BinOp::Add, p, pos) = first {
+            parts.push((&p.1, *pos));
+            first = &p.0;
+        }
+        parts.push((first, pos));
+        parts.reverse();
+        // What comes before the first text may be numbers that are added.
+        let Some(at) = parts.iter().position(|p| matches!(p.0, Expr::Str(_))) else { return false };
+        let mut parts = &parts[..];
+        if at > 1 {
+            first = x;
+            for _ in at..parts.len() - 1 {
+                let Expr::Binary(_, p, _) = first else { return false };
+                first = &p.0;
+            }
+            parts = &parts[at - 1..];
+        }
+        if parts.len() < 3 || parts.len() > 40 {
+            return false;
+        }
+        let mut texts = vec![a::EMPTY];
+        let values = |parts: &[(&Expr, u32)]| {
+            let mut last = false;
+            let mut is_value = |e: &Expr| {
+                last = matches!(e, Expr::Str(_)) && !last;
+                !last
+            };
+            parts.iter().filter(|p| is_value(p.0)).count() as u16
+        };
+        let f = self.temps(values(parts));
+        let mut r = f;
+        let mut fresh = true;
+        for (i, &(e, pos)) in parts.iter().enumerate() {
+            let e = if i == 0 && at > 1 { first } else { e };
+            match e {
+                Expr::Str(s) if fresh => {
+                    texts.pop();
+                    texts.push(*s);
+                    fresh = false;
+                }
+                _ => {
+                    self.expr_to(e, r);
+                    self.at(if i == 0 { parts[1].1 } else { pos });
+                    self.part(e, r, false);
+                    r += 1;
+                    texts.push(a::EMPTY);
+                    fresh = true;
+                }
+            }
+        }
+        self.at(pos);
+        self.join(texts.into(), f, d);
+        true
     }
 
     fn array(&mut self, items: &[Option<Expr>], t: Reg) {
@@ -2135,6 +2215,9 @@ impl<'a> Compiler<'a> {
 
     fn binary(&mut self, op: BinOp, x: &Expr, y: &Expr, pos: u32, d: Reg) {
         use BinOp::*;
+        if op == Add && self.sum(x, y, pos, d) {
+            return;
+        }
         // Adding or subtracting a small whole number.
         if let (Add | Sub, Expr::Num(n)) = (op, y) {
             let v = *n as i32;

@@ -378,6 +378,7 @@ const fullscreenEvent = (e, type) => { N.fire(e && e.isConnected && e.ownerDocum
 const mayFill = (e) => e.isConnected && e.ownerDocument === document && N.mayFullscreen() && !isShown(e)
   && (e.namespaceURI === 'http://www.w3.org/1999/xhtml' ? !isTag(e, 'dialog') : e.namespaceURI === 'http://www.w3.org/2000/svg' ? e.localName === 'svg' : e.namespaceURI === 'http://www.w3.org/1998/Math/MathML' && e.localName === 'math');
 function enterFullscreen(e) {
+  N.may('fullscreen');
   return new Promise((ok, no) => {
     const failed = !mayFill(e) || N.activation() !== 2;
     if (!failed) { N.useActivation(); N.fullscreen(true); }

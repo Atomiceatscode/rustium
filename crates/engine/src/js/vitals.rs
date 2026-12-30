@@ -868,7 +868,7 @@ fn look(vm: &mut Vm) {
     let end = window::now(vm);
     let v = &mut js(vm).vitals;
     let eager = v.wants(PAINT | LARGEST | ELEMENT | SHIFT);
-    v.next_look = end + cost * if cost < 30.0 { 2.0 } else if eager { 4.0 } else { 10.0 };
+    v.next_look = end + cost * if !v.contentful || eager && cost < 30.0 { 2.0 } else if eager { 4.0 } else { 10.0 };
 }
 
 /// The largest thing, and elements that the page is curious about.

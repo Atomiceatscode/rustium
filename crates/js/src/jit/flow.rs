@@ -136,6 +136,8 @@ fn facts(op: &Op) -> Facts {
         | Op::In { d, .. }
         | Op::InstanceOf { d, .. }
         | Op::ToStr { d, .. }
+        | Op::ToPart { s: d, .. }
+        | Op::Join { d, .. }
         | Op::ToKey { d, .. }
         | Op::Not { d, .. }
         | Op::TypeOf { d, .. }

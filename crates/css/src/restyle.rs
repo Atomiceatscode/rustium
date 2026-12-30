@@ -477,7 +477,7 @@ impl StyleTree {
         let mut one = |n: NodeId, old: Option<&Rc<ComputedStyle>>, new: Option<&mut Rc<ComputedStyle>>| match (old, new) {
             (None, None) => {}
             (Some(o), Some(new)) if **o == **new => *new = o.clone(),
-            (Some(o), Some(new)) if o.text == new.text && o.paints_only(new) && doc.element(n).is_some_and(|e| e.ns == rustium_dom::Namespace::Html) => {
+            (Some(o), Some(new)) if o.paints_only(new) && doc.element(n).is_some_and(|e| e.ns == rustium_dom::Namespace::Html) => {
                 pairs.push((o.clone(), new.clone()));
             }
             _ => same = false,

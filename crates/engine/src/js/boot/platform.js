@@ -603,7 +603,7 @@ class NavigatorUAData {
     need(arguments, 1, 'getHighEntropyValues', 'NavigatorUAData');
     const l = sequence(hints).map(String), r = { brands: BRANDS, mobile: false, platform: 'Windows' };
     const all = { architecture: 'x86', bitness: '64', formFactors: ['Desktop'], fullVersionList: BRANDS.map((b) => ({ brand: b.brand, version: b.brand === 'Rustium' ? version : '99.0.0.0' })), model: '', platformVersion: '10.0.0', uaFullVersion: version, wow64: false };
-    for (const k of Object.keys(all)) if (l.includes(k)) r[k] = all[k];
+    if (N.allows('ch-ua-high-entropy-values')) for (const k of Object.keys(all)) if (l.includes(k)) r[k] = all[k];
     return r;
   }
   toJSON() { return { brands: BRANDS, mobile: false, platform: 'Windows' }; }

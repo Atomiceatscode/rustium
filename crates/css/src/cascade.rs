@@ -1646,29 +1646,26 @@ impl Stylist {
                 }
             }
             if old.text != new.text {
-                layout = true;
+                layout |= !old.recolors(&new);
                 stack.extend(doc.flat_children(n).iter().copied().filter(|&c| doc.element(c).is_some()));
             }
             all.extend(pairs);
         }
         if !layout {
             let mut users: QuickMap<usize, u32> = all.iter().map(|(o, _)| (Rc::as_ptr(o) as usize, 0)).collect();
-            // Those that have been styled had theirs, too.
-            let now = tree.styles.iter().flatten().chain(tree.pseudo.values()).chain(all.iter().map(|(o, _)| o));
-            for s in now {
+            for s in tree.styles.iter().flatten().chain(tree.pseudo.values()) {
                 if let Some(n) = users.get_mut(&(Rc::as_ptr(s) as usize)) {
                     *n += 1;
                 }
             }
             for (o, new) in all {
-                if users.get(&(Rc::as_ptr(&o) as usize)).is_some_and(|&n| n > 1) {
-                    layout |= *o != *new;
-                } else if *o == *new {
+                let others = users.get(&(Rc::as_ptr(&o) as usize)).is_some_and(|&n| n > 0);
+                if *o == *new {
                     // The boxes keep the style that they have.
-                    swaps.insert(Rc::as_ptr(&o), new);
-                } else if o.paints_only(&new) {
-                    swaps.insert(Rc::as_ptr(&o), new);
-                } else {
+                    if !others {
+                        swaps.entry(Rc::as_ptr(&o)).or_insert(new);
+                    }
+                } else if others || !o.paints_only(&new) || swaps.insert(Rc::as_ptr(&o), new.clone()).is_some_and(|s: Rc<ComputedStyle>| *s != *new) {
                     layout = true;
                 }
             }

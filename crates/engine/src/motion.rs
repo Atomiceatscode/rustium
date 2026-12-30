@@ -1737,8 +1737,20 @@ impl Core {
             // Boxes can be placed by others that move.
             // Paths go by where boxes are, too.
             rustium_css::Change::Paint(swaps) if !self.placed.is_empty() && !swaps.is_empty() || !swaps.is_empty() && self.zoomed.is_some() || swaps.values().any(|s| s.raw("offset-path").is_some()) => self.dirty = self.dirty.max(Dirty::Layout),
-            rustium_css::Change::Paint(swaps) => {
+            rustium_css::Change::Paint(mut swaps) => {
                 if self.dirty == Dirty::Clean && !swaps.is_empty() {
+                    let own: Vec<_> = swaps.keys().copied().collect();
+                    let whole = self.kept.follow(&mut swaps)
+                        && self.layout.as_ref().is_some_and(|l| {
+                            // Text has to be found along with its element.
+                            let mut found = HashSet::default();
+                            find_styles(l, &swaps, &mut found);
+                            is_whole(l, &swaps, None) && (swaps.len() == own.len() || own.iter().all(|o| found.contains(o)))
+                        });
+                    if !whole {
+                        self.dirty = Dirty::Layout;
+                        return true;
+                    }
                     self.kept.swap(&swaps);
                     let found = self.layout.as_mut().map_or(0, |l| swap_styles(l, &swaps));
                     if found == 0 {
@@ -1761,6 +1773,16 @@ pub(crate) fn find_styles(f: &rustium_layout::Fragment, swaps: &HashMap<*const C
         found.insert(at);
     }
     f.children.iter().for_each(|c| find_styles(c, swaps, found));
+}
+/// Whether all that has the look of an element whose text changes is among the
+/// styles that are replaced. `under` is the element around, if it is one.
+pub(crate) fn is_whole(f: &rustium_layout::Fragment, swaps: &HashMap<*const ComputedStyle, Rc<ComputedStyle>>, under: Option<Option<NodeId>>) -> bool {
+    let under = match swaps.get(&Rc::as_ptr(&f.style)) {
+        Some(new) => (f.style.text != new.text).then_some(f.node),
+        None if under.is_some_and(|n| f.node.is_none() || f.node == n) => return false,
+        None => None,
+    };
+    f.children.iter().all(|c| is_whole(c, swaps, under))
 }
 pub(crate) fn swap_styles(f: &mut rustium_layout::Fragment, swaps: &HashMap<*const ComputedStyle, Rc<ComputedStyle>>) -> usize {
     let mut n = 0;

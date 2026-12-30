@@ -28,6 +28,32 @@ impl Derived {
         entry.1.push((why, s.clone()));
         s
     }
+    /// Has the styles that were made from some that are replaced follow those
+    /// if the text looks different now. Returns false if that cannot be done.
+    fn follow(&mut self, swaps: &mut HashMap<*const ComputedStyle, Rc<ComputedStyle>>) -> bool {
+        let mut todo: Vec<*const ComputedStyle> = swaps.keys().copied().collect();
+        while let Some(at) = todo.pop() {
+            for all in [&mut self.old, &mut self.new] {
+                let Some((from, _)) = all.get(&at) else { continue };
+                let new = swaps[&at].clone();
+                if from.text == new.text {
+                    continue;
+                }
+                let Some((from, mut ways)) = all.remove(&at) else { continue };
+                for (_, s) in &mut ways {
+                    if !Rc::ptr_eq(&s.text, &from.text) {
+                        return false;
+                    }
+                    let to = Rc::new(ComputedStyle { text: new.text.clone(), ..(**s).clone() });
+                    todo.push(Rc::as_ptr(s));
+                    swaps.insert(Rc::as_ptr(s), to.clone());
+                    *s = to;
+                }
+                all.insert(Rc::as_ptr(&new), (new, ways));
+            }
+        }
+        true
+    }
     /// Forgets what was not asked for since the last time.
     pub fn turn(&mut self) {
         self.old = std::mem::take(&mut self.new);
@@ -69,6 +95,12 @@ pub(crate) struct Made {
 }
 
 impl Kept {
+    /// Adds the styles of boxes without an element to those of elements that
+    /// are to be replaced. If it says that this does not work, the next layout
+    /// has to be a real one.
+    pub fn follow(&mut self, swaps: &mut HashMap<*const ComputedStyle, Rc<ComputedStyle>>) -> bool {
+        self.derived.follow(swaps)
+    }
     /// Styles have changed in the fragments, in ways that make no difference
     /// for layout.
     pub fn swap(&mut self, new: &HashMap<*const ComputedStyle, Rc<ComputedStyle>>) {

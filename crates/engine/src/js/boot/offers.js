@@ -11,7 +11,7 @@ const OPEN = 'NotRestoredReasonDetails NotRestoredReasons PerformanceTimingConfi
 const { read, REQUIRED, str, flag, uint, int, among, dbl, flt, orNull, any, event, plain, shapes } = T.makers();
 const out = {}, callable = (f) => typeof f === 'function', frozen = (l) => Object.freeze([...l]);
 const fire = (target, e) => N.fire(target, e), active = () => N.isActive();
-const allowed = (feature, how) => { if (!N.allows(feature)) throw error('SecurityError', `${how}: Access to the feature "${feature}" is disallowed by permissions policy.`); };
+const allowed = (feature, how) => { if (!N.may(feature)) throw error('SecurityError', `${how}: Access to the feature "${feature}" is disallowed by permissions policy.`); };
 const signal = ['signal', (v) => { if (!(v instanceof AbortSignal)) throw new TypeError("Failed to convert value to 'AbortSignal'."); return v; }];
 const later = (ms = 0) => new Promise((f) => setTimeout(f, ms));
 const inert = (names, name = 'InvalidStateError') => Object.fromEntries(names.split(' ').map((n) => [n, () => { throw error(name, 'The object is in an invalid state.'); }]));
@@ -79,7 +79,7 @@ const SensorErrorEvent = event('SensorErrorEvent', [ERROR]);
   const maker = (name, kind, needs, convert, spatial = true) => ({
     new(options = undefined) {
       const o = read(options, 'SensorOptions', [['frequency', dbl], ['referenceFrame', among(['device', 'screen'], 'LocalCoordinateSystem'), 'device']]);
-      for (const n of needs) if (!N.allows(n)) throw error('SecurityError', `Failed to construct '${name}': Access to sensor features is disallowed by permissions policy`);
+      for (const n of needs) if (!N.may(n)) throw error('SecurityError', `Failed to construct '${name}': Access to sensor features is disallowed by permissions policy`);
       let k = kinds.get(kind);
       if (!k) kinds.set(kind, k = { name: kind, users: new Set(), convert, timer: 0, last: null, rate: 0 });
       return { kind: k, needs, wanted: o.frequency, screen: o.referenceFrame === 'screen', state: 'idle', activated: false, reading: null, shown: null, run: 0 };
@@ -230,7 +230,7 @@ MIDIOutputMap | size get(1 has(1
   out.requestMIDIAccess = async (options) => {
     const o = read(options, 'MIDIOptions', [['software', flag, false], ['sysex', flag, false]]);
     if (!active()) throw error('InvalidStateError', 'The frame is not working.');
-    if (!N.allows('midi')) throw error('SecurityError', 'Midi has been disabled in this document by permissions policy.');
+    if (!N.may('midi')) throw error('SecurityError', 'Midi has been disabled in this document by permissions policy.');
     if (!await askFor(['midi'], 'wants to use your MIDI devices')) throw error('NotAllowedError', 'Permission was not granted.');
     return midi.MIDIAccess({ inputs: midi.MIDIInputMap({ map: new Map() }), outputs: midi.MIDIOutputMap({ map: new Map() }), sysexEnabled: o.sysex });
   };
@@ -519,7 +519,7 @@ PaymentMethodChangeEvent : PaymentRequestUpdateEvent | new(1 methodName methodDe
       new(methods, details, options = undefined) {
         const list = sequence(methods).map((m) => read(m, 'PaymentMethodData', [['data', any], ['supportedMethods', str, REQUIRED]]));
         const o = read(options, 'PaymentOptions', [['requestBillingAddress', flag, false], ['requestPayerEmail', flag, false], ['requestPayerName', flag, false], ['requestPayerPhone', flag, false], ['requestShipping', flag, false], ['shippingType', among(['shipping', 'delivery', 'pickup'], 'PaymentShippingType'), 'shipping']]);
-        if (!N.allows('payment')) throw error('SecurityError', `${how}: Must be in a top-level browsing context or an iframe needs to specify allow="payment" explicitly`);
+        if (!N.may('payment')) throw error('SecurityError', `${how}: Must be in a top-level browsing context or an iframe needs to specify allow="payment" explicitly`);
         if (!list.length) throw bad('At least one payment method is required');
         const seen = new Set();
         for (const m of list) { named(m.supportedMethods); if (seen.has(m.supportedMethods)) throw new RangeError(`${how}: Cannot have duplicate payment methods`); seen.add(m.supportedMethods); if (m.data !== undefined) data(m.data); }
@@ -619,7 +619,7 @@ ScreenDetailed : Screen | left top isPrimary isInternal devicePixelRatio label`,
   out.getScreenDetails = async () => {
     const how = "Failed to execute 'getScreenDetails' on 'Window'";
     if (!active()) throw error('InvalidStateError', 'The execution context is not valid.');
-    if (!N.allows('window-management')) throw error('NotAllowedError', 'Permissions check failed.');
+    if (!N.may('window-management')) throw error('NotAllowedError', 'Permissions check failed.');
     if (consent['window-management'] === 'prompt' && N.activation() < 2 || !await askFor(['window-management'], 'wants to manage windows on all your displays')) throw error('NotAllowedError', 'Permission denied.');
     if (!all) {
       const l = look();
@@ -672,7 +672,7 @@ RestrictionTarget | .fromElement{1
   const tags = (l) => sequence(l).map(tag);
   const model = (name, feature, members) => {
     const options = (v) => read(v, `${name}CreateOptions`, members), stop = [signal];
-    const check = (how) => { if (!active()) throw error('InvalidStateError', 'The execution context is not valid.'); if (!N.allows(feature)) throw error('NotAllowedError', `Access denied because the Permission Policy is not enabled.`); };
+    const check = (how) => { if (!active()) throw error('InvalidStateError', 'The execution context is not valid.'); if (!N.may(feature)) throw error('NotAllowedError', `Access denied because the Permission Policy is not enabled.`); };
     return {
       async availability(_, o = undefined) { options(o); if (!active()) throw error('InvalidStateError', 'The execution context is not valid.'); return 'unavailable'; },
       async create(_, o = undefined) { options(o); const { signal } = read(o, `${name}CreateOptions`, stop); check(); if (signal?.aborted) throw signal.reason; throw no(); },
@@ -725,7 +725,7 @@ DOMError | new(1 message name
     const how = "Failed to execute 'queryLocalFonts' on 'Window'";
     const { postscriptNames: only } = read(options, 'QueryOptions', [['postscriptNames', (l) => sequence(l).map(str)]]);
     if (!active()) throw error('InvalidStateError', `${how}: The execution context is not valid.`);
-    if (!N.allows('local-fonts')) throw error('SecurityError', `${how}: Access to the feature "local-fonts" is disallowed by Permissions Policy.`);
+    if (!N.may('local-fonts')) throw error('SecurityError', `${how}: Access to the feature "local-fonts" is disallowed by Permissions Policy.`);
     if (global.document.hidden) throw error('SecurityError', 'Page needs to be visible.');
     if (consent['local-fonts'] === 'prompt' && N.activation() < 2) throw error('SecurityError', 'User activation is required to request permission.');
     if (!await askFor(['local-fonts'], 'wants to see the fonts that are installed on your computer')) throw error('NotAllowedError', 'Permission not granted.');

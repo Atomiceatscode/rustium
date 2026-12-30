@@ -125,7 +125,13 @@ pub(super) fn check_insertion(vm: &mut Vm, parent: NodeId, node: NodeId, child: 
         // new one.
         core(vm).remove(node);
         settle(vm);
-        may_insert(vm, parent, node, child, replaced)?;
+        return may_insert(vm, parent, node, child, replaced);
+    }
+    // The page that it leaves has to notice.
+    if core(vm).doc.has_shadow && core(vm).doc.parent(node).is_some() {
+        if let Some(r) = super::frames::realm_of_node(vm, node).filter(|&r| r != vm.realm) {
+            super::frames::within(vm, r, |vm| core(vm).remove(node));
+        }
     }
     Ok(())
 }

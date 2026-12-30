@@ -551,7 +551,7 @@ if (N.isPage() && global.isSecureContext) {
     const audio = read('audio'), video = read('video');
     if (!audio && !video) throw new TypeError(`${how}: At least one of audio and video must be requested`);
     if (!N.isActive()) throw inert();
-    if (audio && !N.allows('microphone') || video && !N.allows('camera')) throw error('NotAllowedError', 'Permission denied');
+    if (audio && !N.may('microphone') || video && !N.may('camera')) throw error('NotAllowedError', 'Permission denied');
     const wanted = [];
     for (const [kind, set] of [['audio', audio], ['video', video]]) {
       if (!set) continue;
@@ -612,7 +612,7 @@ if (N.isPage() && global.isSecureContext) {
       const c = readConstraints(typeof o.video === 'object' && o.video || {}, how);
       if (c.given.advanced || c.sets[0].some(([, w]) => w.exact !== undefined || w.min !== undefined)) throw new TypeError(`${how}: Neither exact, min nor advanced constraints are allowed.`);
       if (!N.isActive()) throw inert();
-      if (!N.allows('display-capture')) throw error('NotAllowedError', `${how}: Access to the feature "display-capture" is disallowed by permissions policy.`);
+      if (!N.may('display-capture')) throw error('NotAllowedError', `${how}: Access to the feature "display-capture" is disallowed by permissions policy.`);
       const id = ++questionId;
       const yes = await new Promise((f) => { captureSinks.set(id, () => f(N.consented(id))); N.consent(id, `${origin()} wants to see everything on your screen.\n\nAllow that?`); });
       captureSinks.delete(id);
