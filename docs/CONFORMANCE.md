@@ -15,9 +15,9 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | URL parsing (urltestdata) | `vendored` | 987 | 987 | 100% |
 | HTML tokenizer (html5lib) | `vendored` | 7,042 | 7,042 | 100% |
 | HTML tree construction | `vendored` | 3,898 | 3,898 | 100% |
-| JavaScript: language | `test262 language/` | 24,752 | 24,858 | 99.5% |
+| JavaScript: language | `test262 language/` | 24,760 | 24,858 | 99.6% |
 | JavaScript: built-ins | `test262 built-ins/` | 23,980 | 24,245 | 98.9% |
-| JavaScript: Intl | `test262 intl402/` | 3,156 | 3,436 | 91.8% |
+| JavaScript: Intl | `test262 intl402/` | 3,309 | 3,436 | 96.3% |
 | DOM | `dom` | 65,253 | 65,785 | 99.1% |
 | HTML elements in the DOM | `html/dom` | 69,541 | 69,872 | 99.5% |
 | HTML semantics and forms | `html/semantics` | 19,618 | 20,312 | 96.5% |
@@ -127,7 +127,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 - Files that end without any result (a crash, a hang or a script error) have no known number of subtests, so they are **not** in the totals.
 - Left out of web-platform-tests: manual tests, tests marked tentative, and tests that need HTTP/2 on the server.
 - test262 is counted by file, and nothing is left out: proposals the engine does not attempt yet count as failures, and so do languages other than English in `Intl`.
-- The rows were measured on the same day, most of them with the same build; built-ins, accname and html-aam with one a few hours newer. Some areas may have improved since.
+- The rows come from builds of the last few days. The areas that a change can affect are measured again before it is published, the others less often.
 - Tests that compare pictures (reftests) are not in these numbers.
 
 ## Measuring again

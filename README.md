@@ -12,7 +12,7 @@ No Chromium, no WebKit, no Gecko, no V8.
 <img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-d9480f">
 <img alt="Written in Rust" src="https://img.shields.io/badge/rust-stable-d9480f?logo=rust">
 <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-windows-59636e">
-<a href="docs/CONFORMANCE.md"><img alt="test262 language tests: 99.5%" src="https://img.shields.io/badge/test262_language-99.5%25-2f9e44"></a>
+<a href="docs/CONFORMANCE.md"><img alt="test262 language tests: 99.6%" src="https://img.shields.io/badge/test262_language-99.6%25-2f9e44"></a>
 <a href="docs/CONFORMANCE.md"><img alt="DOM tests: 99.1%" src="https://img.shields.io/badge/WPT_dom-99.1%25-2f9e44"></a>
 <a href="LICENSE"><img alt="Licence: BSD-3-Clause" src="https://img.shields.io/badge/licence-BSD--3--Clause-1f6feb"></a>
 
@@ -98,7 +98,7 @@ cargo run --release -p rustium-js -- -e "[1, 2, 3].map(x => x ** 2).join()"
 | **Painting** | Anti-aliased software renderer: gradients, shadows, rounded corners, 2D and 3D transforms, filters, blending, masks, clip paths, SVG and its animations |
 | **JavaScript** | Classes, modules, async, generators, proxies, BigInt, typed arrays, `using`, on a bytecode interpreter with a compiler to x86-64 machine code |
 | **Web APIs** | DOM, fetch, XHR, WebSocket, canvas 2D, WebGL, WebGL 2 and WebGPU, WebRTC, WebCodecs, Web Audio, web, shared and service workers, messaging, blobs, storage that outlasts the browser, IndexedDB, observers, streams, compression, `crypto.subtle`, WebAssembly |
-| **Audio and video** | MP4, WebM, Ogg, MP3, AAC, FLAC and WAV files, media source extensions as streaming sites use them, captions, controls; decoded by Media Foundation |
+| **Audio and video** | MP4, WebM, Ogg, MP3, AAC, FLAC and WAV files, media source extensions as streaming sites use them, captions, controls; decoded by Media Foundation, most video on the graphics card |
 | **Text** | Shaping, ligatures, both directions of writing, font fallback across scripts, WOFF and WOFF2, every legacy encoding |
 | **Network** | HTTP/1.1, HTTP/2 and HTTP/3, WebTransport, TLS 1.2 and 1.3, brotli, gzip and Zstandard, a cache in memory and on the disk, cookies, CORS, mixed content, CORP and COEP checks |
 | **Browser** | Tabs, history, zoom, an address bar that also searches, a dark interface, headless mode |
@@ -146,7 +146,7 @@ flowchart LR
 | Crate | Lines | What it does |
 | --- | ---: | --- |
 | [`engine`](crates/engine) | 92,000 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
-| [`js`](crates/js) | 50,600 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
+| [`js`](crates/js) | 51,200 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
 | [`css`](crates/css) | 30,300 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
 | [`layout`](crates/layout) | 19,600 | Boxes, formatting contexts, line breaking, fonts |
 | [`paint`](crates/paint) | 13,900 | Rasterizer, compositing, canvas 2D, SVG |

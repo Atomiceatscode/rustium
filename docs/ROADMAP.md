@@ -53,6 +53,7 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [x] WebTransport
 - [x] A runner for reftests
 - [x] Audio and video, with media source extensions
+- [x] Video decoded on the graphics card
 - [x] IndexedDB, caches, private files and cookies, kept from one start to the next
 - [x] Web Audio
 - [x] WebGL and WebGL 2, with a shader translator of its own
