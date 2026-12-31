@@ -14,6 +14,7 @@ use std::cell::RefCell;
 pub(crate) struct Derived {
     old: HashMap<*const ComputedStyle, (Rc<ComputedStyle>, Vec<Way>)>,
     new: HashMap<*const ComputedStyle, (Rc<ComputedStyle>, Vec<Way>)>,
+    followed: usize,
 }
 /// What a style was made for, and what came out.
 type Way = (Option<(Display, bool)>, Rc<ComputedStyle>);
@@ -55,6 +56,36 @@ impl Derived {
         }
         true
     }
+    /// The same for one style, which others may still use. Gives the styles
+    /// that were made from it with those that take their places.
+    fn follow_one(&mut self, old: &Rc<ComputedStyle>, new: &Rc<ComputedStyle>) -> Option<Vec<(Rc<ComputedStyle>, Rc<ComputedStyle>)>> {
+        let mut out = vec![(old.clone(), new.clone())];
+        if old.text == new.text {
+            return Some(out);
+        }
+        self.followed += 1;
+        if self.followed > 500 {
+            // Most of these are in nobody's use any more.
+            self.followed = 0;
+            for all in [&mut self.old, &mut self.new] {
+                all.retain(|_, (from, _)| Rc::strong_count(from) > 1);
+            }
+        }
+        let mut at = 0;
+        while let Some((from, to)) = out.get(at).cloned() {
+            at += 1;
+            let key = Rc::as_ptr(&from);
+            let Some((_, ways)) = self.new.get(&key).or_else(|| self.old.get(&key)) else { continue };
+            for (why, s) in ways.clone() {
+                if !Rc::ptr_eq(&s.text, &from.text) {
+                    return None;
+                }
+                let made = self.get(&to, why, || ComputedStyle { text: to.text.clone(), ..(*s).clone() });
+                out.push((s, made));
+            }
+        }
+        Some(out)
+    }
     /// Forgets what was not asked for since the last time.
     pub fn turn(&mut self) {
         self.old = std::mem::take(&mut self.new);
@@ -66,6 +97,8 @@ impl Derived {
 pub struct Kept {
     pub(crate) derived: Derived,
     last: Option<Last>,
+    /// The styles that boxes are still to get, in this order.
+    swapped: Vec<Swapped>,
 }
 
 struct Last {
@@ -142,6 +175,10 @@ impl Kept {
             why("other settings");
             return None;
         }
+        // The element that is edited has no dots, which few have anyway.
+        if whole.shown.3 != bars.editing && !last.tree.dots_gone && bars.editing.is_none_or(|n| last.tree.dotted(n).is_empty()) {
+            whole.shown.3 = bars.editing;
+        }
         if !crate::patch::is_usual(doc, styles) || !Rc::ptr_eq(&whole.counters, &styles.counters) || whole.top != doc.top_layer || whole.shown != shown(bars) {
             why("something unusual");
             return None;
@@ -204,9 +241,34 @@ pub(crate) struct Made {
     /// The margin at its end, and whether margins collapse through it, for
     /// blocks that share the formatting context around them.
     pub flow: Option<(crate::block::Margin, bool)>,
+    /// How far the table around has moved what is in it down, for a cell,
+    /// which has got another height as well.
+    pub cell: Option<f32>,
 }
 
+/// Styles that take the places of others.
+enum Swapped {
+    /// In all boxes. The old ones stay as long as boxes have them.
+    All(HashMap<*const ComputedStyle, Rc<ComputedStyle>>),
+    /// In those of an element or a pseudo-element.
+    One(NodeId, Option<PseudoElement>, Pairs),
+}
+type Pairs = Rc<[(Rc<ComputedStyle>, Rc<ComputedStyle>)]>;
+
 impl Kept {
+    /// The styles to replace for an element that gets another one: its own and
+    /// those of the boxes without an element in it. `None` if they cannot be
+    /// told.
+    pub fn pairs(&mut self, old: &Rc<ComputedStyle>, new: &Rc<ComputedStyle>) -> Option<Pairs> {
+        self.derived.follow_one(old, new).map(Rc::from)
+    }
+    /// Has the boxes of an element follow what was done to its fragments.
+    pub fn swap_one(&mut self, n: NodeId, of: Option<PseudoElement>, pairs: Pairs) {
+        self.swapped.push(Swapped::One(n, of, pairs));
+        if self.swapped.len() > 500 {
+            self.catch_up();
+        }
+    }
     /// Adds the styles of boxes without an element to those of elements that
     /// are to be replaced. If it says that this does not work, the next layout
     /// has to be a real one.
@@ -216,9 +278,60 @@ impl Kept {
     /// Styles have changed in the fragments, in ways that make no difference
     /// for layout.
     pub fn swap(&mut self, new: &HashMap<*const ComputedStyle, Rc<ComputedStyle>>) {
-        for b in self.last.iter_mut().flat_map(|l| l.tree.all_mut()) {
-            if let Some(s) = new.get(&Rc::as_ptr(&b.style)) {
-                b.style = s.clone();
+        if !matches!(self.swapped.last(), Some(Swapped::All(l)) if l.len() < 100) {
+            self.swapped.push(Swapped::All(HashMap::default()));
+        }
+        let Some(Swapped::All(all)) = self.swapped.last_mut() else { return };
+        for s in all.values_mut() {
+            if let Some(n) = new.get(&Rc::as_ptr(s)) {
+                *s = n.clone();
+            }
+        }
+        // Boxes that have a style that is known here already are to get another.
+        for (&k, s) in new {
+            all.entry(k).or_insert_with(|| s.clone());
+        }
+        if self.swapped.len() > 500 {
+            self.catch_up();
+        }
+    }
+    /// Gives the boxes the styles that have come since the last layout.
+    pub(crate) fn catch_up(&mut self) {
+        let all = std::mem::take(&mut self.swapped);
+        let Some(last) = &mut self.last else { return };
+        for one in all {
+            let (n, of, pairs) = match one {
+                Swapped::All(new) => {
+                    for b in last.tree.all_mut() {
+                        if let Some(s) = new.get(&Rc::as_ptr(&b.style)) {
+                            b.style = s.clone();
+                        }
+                    }
+                    continue;
+                }
+                Swapped::One(n, of, pairs) => (n, of, pairs),
+            };
+            let known = last.whole.as_ref().filter(|_| of.is_none()).and_then(|w| w.links.of(n).ok()).flatten();
+            let mut todo = match known {
+                Some(id) => vec![id],
+                None => {
+                    let is = |b: &BoxNode| match b.of {
+                        Some(o) => (o.0, Some(o.1)) == (n, of),
+                        None => of.is_none() && b.node == Some(n),
+                    };
+                    last.tree.all().enumerate().filter(|(_, b)| is(b)).map(|(i, _)| BoxId(i as u32)).collect()
+                }
+            };
+            while let Some(id) = todo.pop() {
+                let b = last.tree.get(id);
+                let nobodys = |&&k: &&BoxId| {
+                    let k = last.tree.get(k);
+                    k.of.is_none() && (k.node.is_none() || matches!(k.kind, BoxKind::Text(_)))
+                };
+                todo.extend(b.children.iter().filter(nobodys));
+                if let Some((_, new)) = pairs.iter().find(|p| Rc::ptr_eq(&p.0, &b.style)) {
+                    last.tree.get_mut(id).style = new.clone();
+                }
             }
         }
     }
@@ -250,7 +363,11 @@ pub(crate) struct Again<'a> {
     /// The boxes that were there before, by new box, and the other way round.
     was: Vec<u32>,
     now: Vec<u32>,
-    fragments: Vec<Option<&'a Fragment>>,
+    /// The fragment of each box in the last page.
+    fragments: RefCell<Vec<*const Fragment>>,
+    /// Whether only those are known that are in boxes that change.
+    few: std::cell::Cell<bool>,
+    page: &'a Fragment,
     /// Equal styles that have taken the place of others.
     styles: HashMap<*const ComputedStyle, Rc<ComputedStyle>>,
     /// The new numbers in the order, if they are not all moved alike.
@@ -271,8 +388,8 @@ impl<'a> Again<'a> {
     pub fn new(kept: &'a Kept, page: &'a Fragment, tree: &BoxTree, root: BoxId, bars: &Scrollbars, images: &Watched, quirks: bool, fonts: u64, same: bool) -> Option<Again<'a>> {
         let last = kept.last.as_ref()?;
         if let Some(w) = last.whole.as_ref().filter(|_| same) {
-            let mut out = Again { last, links: Some(&w.links), was: Vec::new(), now: Vec::new(), fragments: vec![None; tree.all().count()], styles: HashMap::default(), orders: HashMap::default() };
-            out.note(page);
+            let out = Again { last, links: Some(&w.links), was: Vec::new(), now: Vec::new(), fragments: vec![std::ptr::null(); tree.all().count()].into(), few: true.into(), page, styles: HashMap::default(), orders: HashMap::default() };
+            out.note(page, true);
             return Some(out);
         }
         if last.quirks != quirks || last.fonts != fonts || last.size != bars.size {
@@ -302,7 +419,7 @@ impl<'a> Again<'a> {
             at += 1;
         }
         let same_bars = last.elements == bars.elements;
-        let mut out = Again { last, links: None, was: vec![NONE; tree.all().count()], now: vec![NONE; count], fragments: vec![None; count], styles: HashMap::default(), orders: HashMap::default() };
+        let mut out = Again { last, links: None, was: vec![NONE; tree.all().count()], now: vec![NONE; count], fragments: vec![std::ptr::null(); count].into(), few: false.into(), page, styles: HashMap::default(), orders: HashMap::default() };
         // The likely partner of each box, and whether it is the same.
         let mut likely = vec![NONE; out.was.len()];
         for id in order.into_iter().rev() {
@@ -332,6 +449,7 @@ impl<'a> Again<'a> {
                 out.was[id.0 as usize] = old;
                 out.now[old as usize] = id.0;
                 b.intrinsic.set(o.intrinsic.get());
+                b.inner.set(o.inner.get());
                 if last.patched {
                     out.orders.insert(o.order, b.order);
                 }
@@ -340,17 +458,29 @@ impl<'a> Again<'a> {
                 }
             }
         }
-        out.note(page);
+        out.note(page, false);
         Some(out)
     }
 
-    fn note(&mut self, f: &'a Fragment) {
+    /// Notes what boxes the fragments are of. `few` leaves out what is in those
+    /// that will probably be used as they are.
+    fn note(&self, f: &Fragment, few: bool) {
         if let Some(m) = &f.made {
-            if let Some(p) = self.fragments.get_mut(m.how.0.0 as usize) {
-                *p = Some(f);
+            if let Some(p) = self.fragments.borrow_mut().get_mut(m.how.0.0 as usize) {
+                *p = f;
+            }
+            if few && self.links.is_some_and(|l| !l.is_stale(m.how.0)) {
+                return;
             }
         }
-        f.children.iter().chain(&f.foreign).for_each(|c| self.note(c));
+        f.children.iter().chain(&f.foreign).for_each(|c| self.note(c, few));
+    }
+    fn noted(&self, id: BoxId) -> Option<&'a Fragment> {
+        if self.fragments.borrow()[id.0 as usize].is_null() && self.few.replace(false) {
+            self.note(self.page, false);
+        }
+        // SAFETY: these are all in the page, which is borrowed for as long.
+        unsafe { self.fragments.borrow()[id.0 as usize].as_ref() }
     }
 
     fn old(&self, id: BoxId) -> Option<BoxId> {
@@ -368,9 +498,9 @@ impl<'a> Again<'a> {
     /// A copy of the fragment that a box had, if it was made in the same way.
     pub fn fragment(&self, tree: &BoxTree, how: &Trial) -> Option<Fragment> {
         let old = self.old(how.0)?;
-        let f = self.fragments[old.0 as usize]?;
+        let f = self.noted(old)?;
         let m = f.made.as_ref()?;
-        if (m.how.1, m.how.2) != (how.1, how.2) || m.size != (f.w, f.h) || m.kids != f.children.len() {
+        if (m.how.1, m.how.2) != (how.1, how.2) || m.size.0 != f.w || m.size.1 != f.h && m.cell.is_none() || m.kids != f.children.len() {
             return None;
         }
         let (mut out, pending) = if self.links.is_some() {
@@ -383,6 +513,12 @@ impl<'a> Again<'a> {
         (out.x, out.y, out.fixed, out.hidden, out.margin) = (0.0, 0.0, false, false, m.margin);
         [out.first_baseline, out.last_baseline, out.side_baselines[0], out.side_baselines[1]] = m.baselines;
         out.pending = pending;
+        if let Some(shift) = m.cell {
+            out.h = m.size.1;
+            if shift != 0.0 {
+                out.children.iter_mut().for_each(|k| k.y -= shift);
+            }
+        }
         Some(out)
     }
 
@@ -474,7 +610,11 @@ impl Layouter<'_> {
             && self.trim.is_none_or(|t| t.0 != id || t.1 == [false; 2])
             && self.joined.is_none_or(|j| j.0 != id)
             && self.reach.is_none_or(|j| j.0 != id)
-            && !self.style(id).display.is_table_part()
+            && match self.style(id).display {
+                // Borders that are shared depend on what is around.
+                Display::TableCell => !self.style(id).text.border_collapse,
+                d => !d.is_table_part(),
+            }
     }
     /// How a box with a formatting context of its own is laid out, if that
     /// can be remembered.
@@ -496,6 +636,7 @@ impl Layouter<'_> {
         let mut f = self.last?.fragment(self.tree, how)?;
         if let Some(m) = &mut f.made {
             m.how.0 = how.0;
+            m.cell = None;
         }
         Some(f)
     }
@@ -508,6 +649,7 @@ impl Layouter<'_> {
             kids: f.children.len(),
             pending: f.pending.clone(),
             flow,
+            cell: None,
         }));
     }
 }

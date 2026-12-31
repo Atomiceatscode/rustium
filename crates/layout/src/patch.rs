@@ -62,7 +62,7 @@ impl Links {
         }
     }
     /// The box of an element, or `Err` if there are several.
-    fn of(&self, n: NodeId) -> Result<Option<BoxId>, ()> {
+    pub fn of(&self, n: NodeId) -> Result<Option<BoxId>, ()> {
         match *self.at.get(n.0 as usize) {
             NONE => Ok(None),
             i if i == NONE - 1 => Err(()),
@@ -78,7 +78,7 @@ impl Links {
         let mut at = id.0;
         while let Some(s) = self.stale.get_mut(at as usize).filter(|s| **s != self.now) {
             *s = self.now;
-            tree.get(BoxId(at)).intrinsic.set(None);
+            tree.get(BoxId(at)).unmeasure();
             out.push(BoxId(at));
             at = self.up[at as usize];
         }
@@ -98,12 +98,44 @@ fn role(b: &BoxNode) -> (Display, bool, bool, i32) {
 }
 
 fn is_able(b: &BoxNode) -> bool {
+    b.tight && b.split.is_none() && b.of.is_none() && is_made_alone(b)
+}
+fn is_made_alone(b: &BoxNode) -> bool {
     use Display::*;
-    b.tight
-        && b.split.is_none()
-        && b.of.is_none()
-        && matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer | BoxKind::Flex | BoxKind::Grid)
+    matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer | BoxKind::Flex | BoxKind::Grid)
         && matches!(b.style.display, Block | InlineBlock | ListItem | FlowRoot | Flex | InlineFlex | Grid | InlineGrid)
+}
+
+/// Which boxes stay when those around them are made anew.
+pub(crate) struct Reuse<'a> {
+    links: &'a Links,
+    /// All that has changed, and what is around it.
+    dirty: &'a HashSet<NodeId>,
+}
+impl Reuse<'_> {
+    /// The box of an element that can stay in that of its parent.
+    pub fn known(&self, tree: &BoxTree, doc: &Document, styles: &StyleTree, parent: NodeId, n: NodeId) -> Option<BoxId> {
+        if self.dirty.contains(&n) {
+            return None;
+        }
+        let id = self.links.of(n).ok()??;
+        let b = tree.get(id);
+        let up = tree.get(BoxId(*self.links.up.get(id.0 as usize).filter(|&&u| u != NONE)?));
+        let is_block = |b: &BoxNode| matches!(b.style.display, Display::Block | Display::ListItem | Display::FlowRoot | Display::Flex | Display::Grid);
+        let same = styles.get(n).is_some_and(|s| Rc::ptr_eq(s, &b.style)) && up.node == Some(parent) && up.of.is_none();
+        let group = |b: &BoxNode| matches!(b.style.display, Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup);
+        // Borders that are shared depend on what is around.
+        let in_table = !b.style.text.border_collapse
+            && matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer)
+            && match b.style.display {
+                Display::TableCell => up.style.display == Display::TableRow,
+                Display::TableRow => group(up),
+                _ => group(b) && matches!(up.style.display, Display::Table | Display::InlineTable),
+            };
+        let simple = b.item && b.split.is_none() && b.of.is_none() && b.order != 0;
+        let usual = simple && (in_table || is_made_alone(b) && is_block(b) && is_block(up)) && !up.is_fieldset && !up.fits_content;
+        (same && usual && doc.element(n).is_some_and(|e| e.state.layer == 0)).then_some(id)
+    }
 }
 
 /// Where to begin with what has changed for some nodes: the innermost elements
@@ -194,8 +226,18 @@ pub(crate) fn patch(
     let mut stale = Vec::new();
     links.now += 1;
     let mut whole = true;
-    for way in places(doc, styles, tree, links, nodes).ok_or(true)? {
-        one(tree, links, doc, styles, bars, derived, &way, changed, &mut stale, &mut whole).ok_or(whole)?;
+    let ways = places(doc, styles, tree, links, nodes).ok_or(true)?;
+    let mut dirty: HashSet<NodeId> = HashSet::default();
+    for &n in nodes {
+        for up in [Document::flat_parent, Document::composed_parent] {
+            let mut at = Some(n);
+            while let Some(a) = at.filter(|&a| dirty.insert(a) || a == n) {
+                at = up(doc, a);
+            }
+        }
+    }
+    for way in ways {
+        one(tree, links, doc, styles, bars, derived, &dirty, &way, changed, &mut stale, &mut whole).ok_or(whole)?;
     }
     if !changed.is_empty() {
         let shows = |b: &BoxNode| matches!(&b.kind, BoxKind::Replaced(r) if crate::again::shows(r, changed)) || b.marker.as_ref().is_some_and(|m| m.image.is_some());
@@ -223,12 +265,13 @@ impl Links {
     }
 }
 
-fn all_in(tree: &BoxTree, id: BoxId) -> Vec<BoxId> {
+/// A box and all in it, but for what is in or among those that stay.
+fn all_in(tree: &BoxTree, id: BoxId, stay: impl Fn(BoxId) -> bool) -> Vec<BoxId> {
     let mut all = vec![id];
     let mut at = 0;
     while at < all.len() {
         let b = tree.get(all[at]);
-        all.extend(b.children.iter().chain(&b.legend).copied());
+        all.extend(b.children.iter().chain(&b.legend).copied().filter(|&k| !stay(k)));
         at += 1;
     }
     all
@@ -242,6 +285,7 @@ fn one(
     styles: &StyleTree,
     bars: &Scrollbars,
     derived: &mut Derived,
+    dirty: &HashSet<NodeId>,
     way: &[NodeId],
     changed: &HashSet<&str>,
     stale: &mut Vec<BoxId>,
@@ -249,6 +293,11 @@ fn one(
 ) -> Option<()> {
     let first = tree.all().count();
     let mut found = None;
+    // First letters and lines are made of what is further in.
+    let starts = |a: NodeId| [PseudoElement::FirstLetter, PseudoElement::FirstLine].iter().any(|&p| styles.pseudo(a, p).is_some());
+    // What is in slots changes along with what is in the host.
+    let slotted = |n: NodeId| doc.element(n).is_some_and(|e| e.shadow.is_some() || e.name == "slot") || doc.shadow(n).is_some();
+    let plain = !way.iter().any(|&a| starts(a)) && !dirty.iter().any(|&n| slotted(n));
     for (i, &n) in way.iter().enumerate() {
         let Some(e) = doc.element(n) else { continue };
         if e.state.layer != 0 {
@@ -263,7 +312,8 @@ fn one(
         if doc.is_html(n, "body") && doc.quirks == QuirksMode::Quirks {
             return None;
         }
-        let new = tree.remake(doc, styles, bars, derived, n, way.len() - i - 2);
+        let reuse = Reuse { links, dirty };
+        let new = tree.remake(doc, styles, bars, derived, Some(&reuse).filter(|_| plain), n, way.len() - i - 2);
         if !tree.combined.is_empty() || !tree.initials.is_empty() {
             no(|| "combined or initials".into());
             tree.cut(first);
@@ -302,14 +352,16 @@ fn one(
     let total = tree.all().count();
 
     // Boxes that are the same as before stay.
-    let before = all_in(tree, old);
+    let kept = std::cell::RefCell::new(HashSet::<BoxId>::default());
+    let made = all_in(tree, new, |k| (k.0 as usize) < first && { kept.borrow_mut().insert(k); true });
+    let kept = kept.into_inner();
+    let before = all_in(tree, old, |k| kept.contains(&k));
     let mut names: HashMap<_, u32> = HashMap::with_capacity_and_hasher(before.len(), Default::default());
     for &i in &before {
         if let Some(k) = crate::again::name(tree.get(i)) {
             names.entry(k).and_modify(|p| *p = NONE).or_insert(i.0);
         }
     }
-    let made = all_in(tree, new);
     // The likely partner of each new box, and the one that stays in its place.
     let mut likely = vec![NONE; total - first];
     let mut same = vec![NONE; total - first];
@@ -323,7 +375,7 @@ fn one(
             match crate::again::name(b) {
                 Some(k) => names.get(&k).copied().unwrap_or(NONE),
                 None => {
-                    let kid = b.children.first().map_or(NONE, |k| likely[k.0 as usize - first]);
+                    let kid = b.children.first().map_or(NONE, |k| if (k.0 as usize) < first { k.0 } else { likely[k.0 as usize - first] });
                     if kid == NONE { NONE } else { links.up[kid as usize] }
                 }
             }
@@ -333,7 +385,7 @@ fn one(
         }
         likely[i] = was;
         let o = tree.get(BoxId(was));
-        let is = |k: &BoxId, p: &BoxId| same[k.0 as usize - first] == p.0;
+        let is = |k: &BoxId, p: &BoxId| if (k.0 as usize) < first { k == p } else { same[k.0 as usize - first] == p.0 };
         let kids = b.children.len() == o.children.len() && b.children.iter().zip(&o.children).all(|(k, p)| is(k, p));
         let legend = match (&b.legend, &o.legend) {
             (None, None) => true,
@@ -352,7 +404,7 @@ fn one(
 
     // The new ones among them get linked with those.
     *whole = false;
-    let real = |k: BoxId| match same[k.0 as usize - first] {
+    let real = |k: BoxId| match same.get((k.0 as usize).wrapping_sub(first)).copied().unwrap_or(NONE) {
         NONE => k,
         i => BoxId(i),
     };
@@ -374,7 +426,7 @@ fn one(
     let mut stays: HashSet<BoxId> = HashSet::default();
     let mut todo = vec![new];
     while let Some(id) = todo.pop() {
-        if stays.insert(id) {
+        if stays.insert(id) && !kept.contains(&id) {
             let b = tree.get(id);
             todo.extend(b.children.iter().chain(&b.legend).copied());
         }
@@ -408,7 +460,7 @@ fn one(
 
     // Their places in the document lie between those around them.
     let after = follower(tree, links, old);
-    number(tree, old, start, after)?;
+    number(tree, old, start, after, &kept)?;
     fresh.iter().for_each(|&i| links.stale[i.0 as usize] = links.now);
     links.touch(tree, old, stale);
     Some(())
@@ -430,20 +482,37 @@ fn follower(tree: &BoxTree, links: &Links, id: BoxId) -> u32 {
 }
 
 /// Gives the new boxes in `id` numbers between those that the others have.
-fn number(tree: &mut BoxTree, id: BoxId, start: u32, end: u32) -> Option<()> {
+fn number(tree: &mut BoxTree, id: BoxId, start: u32, end: u32, kept: &HashSet<BoxId>) -> Option<()> {
     // It keeps its own.
     tree.get_mut(id).order = start;
     let (mut left, mut new, mut last) = (Vec::new(), Vec::new(), start);
     tree.in_order(id, &mut left);
-    let flush = |tree: &mut BoxTree, new: &mut Vec<BoxId>, last: u32, end: u32| {
-        let step = ((end - last) / (new.len() as u32 + 1)).min(STEP);
+    let flush = |tree: &mut BoxTree, new: &mut Vec<BoxId>, last: u32, end: u32, at_start: bool| {
+        let n = new.len() as u32;
+        // More may come at the start or the end of a list.
+        let step = ((end - last) / (n + 1)).min(16);
         if step == 0 {
             return None;
         }
+        let from = if at_start { end - step * (n + 1) } else { last };
         for (i, id) in new.drain(..).enumerate() {
-            tree.get_mut(id).order = last + step * (i as u32 + 1);
+            tree.get_mut(id).order = from + step * (i as u32 + 1);
         }
         Some(())
+    };
+    // What is in the boxes that stay has numbers up to where the last one is.
+    let mut within: Option<BoxId> = None;
+    let (mut before, mut at_start) = (id, false);
+    let mut kids = Vec::new();
+    let mut last_in = |tree: &BoxTree, mut id: BoxId| {
+        loop {
+            kids.clear();
+            tree.in_order(id, &mut kids);
+            match kids.first() {
+                Some(&k) => id = k,
+                None => return tree.get(id).order,
+            }
+        }
     };
     while let Some(id) = left.pop() {
         let order = tree.get(id).order;
@@ -451,12 +520,27 @@ fn number(tree: &mut BoxTree, id: BoxId, start: u32, end: u32) -> Option<()> {
             if order <= last {
                 return None;
             }
-            flush(tree, &mut new, last, order)?;
+            flush(tree, &mut new, last, order, at_start)?;
             last = order;
+            before = id;
+            within = kept.contains(&id).then_some(id);
+            if within.is_some() {
+                continue;
+            }
         } else {
+            if let Some(k) = within.take() {
+                last = last_in(tree, k);
+            }
+            if new.is_empty() {
+                let b = tree.get(before);
+                at_start = b.children.first() == Some(&id) && b.children.len() > 1;
+            }
             new.push(id);
         }
         tree.in_order(id, &mut left);
     }
-    flush(tree, &mut new, last, end)
+    if let (Some(k), false) = (within, new.is_empty()) {
+        last = last_in(tree, k);
+    }
+    flush(tree, &mut new, last, end, at_start)
 }

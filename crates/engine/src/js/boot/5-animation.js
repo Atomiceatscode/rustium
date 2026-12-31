@@ -36,6 +36,7 @@ function schedule(a, s, kind, currentTime, timelineTime, at) {
 }
 /** Does without an animation that nobody holds, once nothing more happens to it by itself. */
 const letGo = (a) => { if (a.playState !== 'running' && internals.get(a).ready.done && !owed.some((x) => x.a === a)) lively.delete(a); };
+const lost = new global.FinalizationRegistry((id) => { if (known.get(id)?.deref()) return; known.delete(id); if (effects.get(N.anim('effectId', id))?.deref()) return; const e = N.anim('lost', id); if (e !== null) effects.delete(e); });
 const owed = [];
 function sendOwed() {
   const l = owed.splice(0).sort((x, y) => x.at === y.at ? x.a === y.a ? 0 : x.rank - y.rank || x.id - y.id : x.at - y.at);
@@ -439,7 +440,7 @@ class Animation extends EventTarget {
     }
     this.#i = wrap ? number : N.anim('animation');
     this.#s = { id: this.#i, ready: new Later(this), finished: new Later(this) };
-    internals.set(this, this.#s); known.set(this.#i, new WeakRef(this));
+    internals.set(this, this.#s); known.set(this.#i, new WeakRef(this)); lost.register(this, this.#i);
     if (!wrap || !N.anim('pending', this.#i)) this.#s.ready.resolve();
     this.#t = tl;
     if (!wrap) { const c = clockOf(tl); if (c !== 0) N.anim('setTimeline', this.#i, c); }

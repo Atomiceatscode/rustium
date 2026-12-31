@@ -625,6 +625,7 @@ impl Vm {
     }
 
     pub fn collect_garbage(&mut self) {
+        self.wasm.forget_calls();
         if self.trimmed.elapsed().as_secs() >= 5 || self.stress {
             self.trim();
             self.trimmed = std::time::Instant::now();

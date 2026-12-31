@@ -7,6 +7,7 @@ mod api;
 mod compile;
 mod decode;
 mod exec;
+mod machine;
 mod ops;
 mod simd;
 mod strings;
@@ -34,6 +35,9 @@ pub struct State {
     active: Vec<ObjId>,
     /// Marks exceptions that JavaScript has thrown.
     js_tag: Option<Rc<Tag>>,
+    bridge: machine::Bridge,
+    /// Room for frames, to be used again.
+    spare: Vec<exec::Frame>,
 }
 
 /// How many registers all functions share.
@@ -45,6 +49,10 @@ impl State {
     pub(crate) fn roots(&self, heap: &crate::heap::Heap, out: &mut Vec<Value>) {
         out.extend(self.active.iter().map(|&o| Value::Obj(o)));
         out.extend(self.stack[..self.top.min(self.stack.len())].iter().filter_map(|&v| suspect(v)).filter(|&v| heap.is_live(v)));
+    }
+    /// Functions may be gone, and others may have their numbers.
+    pub(crate) fn forget_calls(&self) {
+        self.bridge.forget_calls();
     }
     /// Makes sure that there are registers.
     fn ready(&mut self) {
@@ -100,6 +108,8 @@ pub struct Instance {
     exports: Cell<Option<ObjId>>,
     /// How many functions it has imported so far.
     imported: Cell<u32>,
+    /// Where the values of globals are, for machine code.
+    cells: RefCell<Vec<*const Cell<u64>>>,
 }
 
 pub enum Target {

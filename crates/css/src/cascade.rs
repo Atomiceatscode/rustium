@@ -493,6 +493,11 @@ fn has_no_contents(name: &str) -> bool {
 }
 
 impl Stylist {
+    /// Drops the rules of shadow trees that are gone.
+    pub fn forget_nodes(&mut self, gone: &dyn Fn(NodeId) -> bool) {
+        self.shadows.retain(|n, _| !gone(*n));
+    }
+
     /// `author` sheets are in document order, with imports already expanded.
     pub fn new(author: &[Rc<Stylesheet>], viewport: Viewport, quirks: bool, math: bool, xml: bool) -> Self {
         thread_local! {
@@ -1830,11 +1835,11 @@ impl Stylist {
                 Namespace::Html => hints::presentational_hints(doc, n, e),
                 Namespace::Svg => hints::svg_presentation_attributes(e, doc.parent(n).and_then(|p| doc.element(p)).is_none_or(|p| p.ns != Namespace::Svg)),
                 Namespace::MathMl => hints::math_attributes(e),
-                _ => Vec::new(),
+                _ => Rc::default(),
             };
             if !h.is_empty() {
                 share = None;
-                matched.push(((ORIGIN_HINT, 0, 0, 0), h.into()));
+                matched.push(((ORIGIN_HINT, 0, 0, 0), h));
             }
             if let Some(css) = e.inline_style() {
                 share = None;

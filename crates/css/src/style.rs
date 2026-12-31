@@ -1243,17 +1243,22 @@ impl ComputedStyle {
     pub fn recolors(&self, o: &ComputedStyle) -> bool {
         let (a, b) = (&self.text, &o.text);
         if Rc::ptr_eq(a, b) || (a.color, a.visible, a.cursor, a.pointer_events, a.no_select) == (b.color, b.visible, b.cursor, b.pointer_events, b.no_select) {
-            return false;
+            // Nobody asks for custom properties once there are styles.
+            return !Rc::ptr_eq(a, b) && a.vars != b.vars && TextStyle { vars: b.vars.clone(), ..(**a).clone() } == **b;
         }
-        // The color of these is written down with the lines, the borders or
-        // the marker.
+        // The color of these is written down with the borders or the marker.
         let noted = |s: &ComputedStyle| {
-            s.text_decoration.any() || s.text.border_collapse || s.is_list_item() && s.text.list_style_type != ListStyle::None || s.raw("text-emphasis-style").is_some()
+            s.text.border_collapse || s.is_list_item() && s.text.list_style_type != ListStyle::None || s.raw("text-emphasis-style").is_some()
         };
         !noted(self) && !noted(o) && !a.collapsed && {
-            let t = TextStyle { color: b.color, visible: b.visible, cursor: b.cursor, pointer_events: b.pointer_events, no_select: b.no_select, ..(**a).clone() };
+            let t = TextStyle { color: b.color, visible: b.visible, cursor: b.cursor, pointer_events: b.pointer_events, no_select: b.no_select, vars: b.vars.clone(), ..(**a).clone() };
             t == **b
         }
+    }
+
+    /// The color of lines at the text.
+    pub fn line_color(&self) -> Color {
+        self.text_decoration_color.unwrap_or_else(|| self.text_stroke().filter(|t| t.1.a > 0).map_or_else(|| self.text_fill(), |t| t.1))
     }
 
     /// Whether another style differs only in ways that leave the layout alone.
@@ -1267,7 +1272,7 @@ impl ComputedStyle {
             rotate: o.rotate,
             scale: o.scale,
             background_color: o.background_color,
-            background: FillLayers { image: self.background.image.clone(), ..o.background.clone() },
+            background: if self.background.has_image() || o.background.has_image() { FillLayers { image: self.background.image.clone(), ..o.background.clone() } } else { o.background.clone() },
             box_shadow: o.box_shadow.clone(),
             border_color: o.border_color,
             border_radius: o.border_radius.clone(),
@@ -1276,6 +1281,7 @@ impl ComputedStyle {
             outline_color: o.outline_color,
             outline_offset: o.outline_offset,
             text_decoration_color: o.text_decoration_color,
+            restyled: o.restyled,
             raw: o.raw.clone(),
             text: if self.recolors(o) { o.text.clone() } else { self.text.clone() },
             ..self.clone()
@@ -1289,7 +1295,8 @@ impl ComputedStyle {
                         | "transform-style" | "transform-box" | "will-change" | "object-position" | "image-rendering" | "column-rule-color"
                 )
         };
-        let same = |a: &crate::raw::Raw, b: &crate::raw::Raw| a.iter().filter(|e| !paints(e.0)).all(|e| b.iter().any(|f| f == e));
+        let lined = self.text_decoration.any();
+        let same = |a: &crate::raw::Raw, b: &crate::raw::Raw| a.iter().filter(|e| !paints(e.0) || lined && e.0.starts_with("text-decoration-")).all(|e| b.iter().any(|f| f == e));
         // Lines go around the corners of some floats.
         let round = |s: &Self| (s.border_radius.clone(), s.corner_shapes());
         if !self.raw.is_empty() && self.raw("shape-outside").is_some() && round(self) != round(o) {

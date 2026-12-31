@@ -405,10 +405,10 @@ impl Layouter<'_> {
     /// A box like another one with a style of its own.
     fn with_style(&mut self, id: BoxId, style: Rc<ComputedStyle>) -> BoxId {
         let mut b = self.tree.get(id).clone();
-        b.intrinsic.set(None);
+        b.unmeasure();
         if let BoxKind::Turned(inner) = b.kind {
             let mut i = self.tree.get(inner).clone();
-            i.intrinsic.set(None);
+            i.unmeasure();
             i.style = Rc::new(style.turned(style.turn.inverse().then(i.frame)));
             b.kind = BoxKind::Turned(self.tree.add(i));
         }

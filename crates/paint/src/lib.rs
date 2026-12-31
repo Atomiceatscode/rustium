@@ -686,7 +686,7 @@ pub fn hit_test(scene: &Scene, x: f32, y: f32, fonts: &mut FontContext, res: &mu
     let mut p = Painter::new(scene, target, &mut *fonts, &mut *res, huge);
     p.run();
     // Some boxes are found through others, which might have been left out.
-    if !p.astray.is_empty() {
+    if !p.astray.is_empty() || !scene.doc.scopes.is_empty() {
         let target = Target::Probe(x * scene.scale, y * scene.scale, Hit::default());
         p = Painter::new(scene, target, fonts, res, huge);
         p.whole = true;
@@ -1049,6 +1049,8 @@ pub fn content_area(f: &Fragment) -> Rect {
             let (h, v) = (c.style.overflow_x != Overflow::Visible, c.style.overflow_y != Overflow::Visible);
             match own.as_ref().or(around) {
                 _ if is_box && !c.style.raw.is_empty() && (c.style.contains_paint() || c.style.containment().layout) => {}
+                // Mostly nothing comes out of a box.
+                None if c.tight().is_some_and(|a| cx + a[0] >= all.x0 && cy + a[1] >= all.y0 && cx + a[2] <= all.x1 && cy + a[3] <= all.y1) => {}
                 around if !c.style.clips() => extent(c, cx, cy, around, whole, all),
                 // Clipped on one axis only.
                 None if h != v => {

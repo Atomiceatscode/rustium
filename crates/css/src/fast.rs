@@ -289,7 +289,16 @@ impl Vars {
             |h, (k, x)| {
                 let mut q = Quick::default();
                 q.write(k.as_bytes());
+                // A few tokens are looked at, or all values that scripts give
+                // to one variable end up in one list.
                 q.write_usize(x.as_ref().map_or(0, |x| x.len() + 1));
+                for t in x.iter().flat_map(|x| x.iter()).take(8) {
+                    match t {
+                        Token::Number(value) | Token::Dimension(value, _) | Token::Percentage(value) => q.write_u32(value.to_bits()),
+                        Token::Ident(s) | Token::Hash(s, _) | Token::String(s) => q.write(s.as_bytes()),
+                        _ => {}
+                    }
+                }
                 h.wrapping_add(q.finish())
             },
         );

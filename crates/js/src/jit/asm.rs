@@ -35,6 +35,11 @@ pub enum Cc {
     A = 7,
     S = 8,
     P = 10,
+    NP = 11,
+    L = 12,
+    GE = 13,
+    LE = 14,
+    G = 15,
 }
 
 /// Memory at a register plus a distance.
@@ -52,6 +57,8 @@ pub struct Asm {
     labels: Vec<usize>,
     /// Jumps whose distance, of four bytes, has to be filled in.
     uses: Vec<(usize, Label)>,
+    /// Distances between places.
+    gaps: Vec<(usize, Label, Label)>,
 }
 
 impl Asm {
@@ -71,6 +78,10 @@ impl Asm {
             let to = self.place(l);
             assert!(to != usize::MAX, "a jump leads nowhere");
             let by = (to as i64 - at as i64 - 4) as i32;
+            self.code[at..at + 4].copy_from_slice(&by.to_le_bytes());
+        }
+        for (at, to, from) in std::mem::take(&mut self.gaps) {
+            let by = (self.place(to) as i64 - self.place(from) as i64) as i32;
             self.code[at..at + 4].copy_from_slice(&by.to_le_bytes());
         }
     }
@@ -117,6 +128,64 @@ impl Asm {
             self.byte(rex);
         }
         self.code.extend_from_slice(op);
+    }
+
+    // ---- by opcode -----------------------------------------------------
+
+    /// Any instruction with two registers. The first one can also be a part of
+    /// the opcode.
+    pub fn any(&mut self, prefix: u8, wide: bool, op: &[u8], reg: u8, rm: u8) {
+        self.rr(prefix, wide, op, reg, rm);
+    }
+    /// The same for the lowest byte of the second register.
+    pub fn any_low(&mut self, wide: bool, op: &[u8], reg: u8, rm: u8) {
+        // Without a prefix some numbers mean other registers.
+        self.byte(0x40 | (wide as u8) << 3 | (reg >> 3) << 2 | rm >> 3);
+        self.code.extend_from_slice(op);
+        self.byte(0xc0 | (reg & 7) << 3 | rm & 7);
+    }
+    pub fn any_mem(&mut self, prefix: u8, wide: bool, op: &[u8], reg: u8, m: M) {
+        self.rm(prefix, wide, op, reg, m);
+    }
+    /// With memory at the sum of two registers and a distance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn any_at(&mut self, prefix: u8, wide: bool, op: &[u8], reg: u8, base: R, index: R, by: i32) {
+        if prefix != 0 {
+            self.byte(prefix);
+        }
+        // Always there, for the lowest bytes of registers.
+        self.byte(0x40 | (wide as u8) << 3 | (reg >> 3) << 2 | (index >> 3) << 1 | base >> 3);
+        self.code.extend_from_slice(op);
+        let short = i8::try_from(by);
+        self.byte(if short.is_ok() { 0x44 } else { 0x84 } | (reg & 7) << 3);
+        self.byte((index & 7) << 3 | base & 7);
+        match short {
+            Ok(b) => self.byte(b as u8),
+            Err(_) => self.int(by),
+        }
+    }
+    /// Fills `rdx` with the sign of `rax`, before a division.
+    pub fn any_sign(&mut self, wide: bool) {
+        if wide {
+            self.byte(0x48);
+        }
+        self.byte(0x99);
+    }
+    /// All 16 bytes of a register.
+    pub fn load_wide(&mut self, d: X, m: M) {
+        self.rm(0, false, &[0x0f, 0x10], d, m);
+    }
+    pub fn store_wide(&mut self, m: M, s: X) {
+        self.rm(0, false, &[0x0f, 0x11], s, m);
+    }
+    /// The last byte of an instruction.
+    pub fn tail(&mut self, b: u8) {
+        self.byte(b);
+    }
+    /// The distance between two places, as a number of 32 bits.
+    pub fn distance(&mut self, to: Label, from: Label) {
+        self.gaps.push((self.code.len(), to, from));
+        self.int(0);
     }
 
     // ---- general registers ---------------------------------------------

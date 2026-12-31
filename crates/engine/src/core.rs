@@ -692,6 +692,8 @@ pub struct Core {
     pub console: Vec<(&'static str, String)>,
     /// Boxes of the elements in page coordinates, for the current layout.
     pub(crate) rects: RefCell<Option<Rc<HashMap<NodeId, Rect>>>>,
+    /// How many have asked for one of these since the last change.
+    rect_asks: Cell<u32>,
     /// For quick searches in this layout.
     pub(crate) places: RefCell<Places>,
     /// Changes whenever something may have moved.
@@ -914,6 +916,7 @@ impl Core {
             js: Default::default(),
             console: Vec::new(),
             rects: RefCell::new(None),
+            rect_asks: Cell::new(0),
             places: Default::default(),
             generation: 0,
             referrer: String::new(),
@@ -2082,20 +2085,35 @@ impl Core {
     }
     /// Gives the boxes other styles that differ only in how they are painted,
     /// unless some of the boxes cannot be found.
-    fn repaint(&mut self, mut swaps: HashMap<*const rustium_css::ComputedStyle, Rc<rustium_css::ComputedStyle>>) {
+    fn repaint(&mut self, swaps: Vec<rustium_css::Swap>) {
         if !swaps.is_empty() {
-            if !self.placed.is_empty() || self.zoomed.is_some() || swaps.values().any(|s| s.raw("offset-path").is_some()) {
+            if !self.placed.is_empty() || self.zoomed.is_some() || swaps.iter().any(|s| s.new.raw("offset-path").is_some()) {
                 return;
             }
-            let Some(l) = &self.layout else { return };
-            let mut found = HashSet::default();
-            crate::motion::find_styles(l, &swaps, &mut found);
-            if found.len() < swaps.len() || !self.kept.follow(&mut swaps) || !crate::motion::is_whole(l, &swaps, None) {
+            let mut swaps = swaps;
+            for s in swaps.iter_mut().filter(|s| s.of.is_none()) {
+                // The boxes of buttons and the like have their own idea of what
+                // they are.
+                if !self.doc.element(s.node).is_some_and(|e| matches!(e.name.as_str(), "button" | "input" | "select" | "textarea" | "meter" | "progress" | "fieldset")) {
+                    continue;
+                }
+                let Some((f, ..)) = self.fragment_of(s.node) else { continue };
+                let like = |to: &rustium_css::ComputedStyle| rustium_css::ComputedStyle { display: f.style.display, ..to.clone() };
+                if !Rc::ptr_eq(&f.style, &s.old) && s.old.display == s.new.display && *f.style == like(&s.old) {
+                    (s.old, s.new) = (f.style.clone(), Rc::new(like(&s.new)));
+                }
+            }
+            let Some(l) = &mut self.layout else { return };
+            let mut all = Vec::with_capacity(swaps.len());
+            for s in &swaps {
+                let Some(pairs) = self.kept.pairs(&s.old, &s.new) else { return };
+                all.push(((s.node, s.of), pairs));
+            }
+            if !crate::motion::swap_in(l, &all.iter().map(|(k, p)| (*k, &**p)).collect()) {
                 return;
             }
-            self.kept.swap(&swaps);
-            if let Some(l) = &mut self.layout {
-                crate::motion::swap_styles(l, &swaps);
+            for ((n, of), pairs) in all {
+                self.kept.swap_one(n, of, pairs);
             }
             self.rects.replace(None);
             self.generation += 1;
@@ -2455,6 +2473,7 @@ impl Core {
             let (pw, ph) = ((w - self.page_bars[0]).max(0.0), (h - self.page_bars[1]).max(0.0));
             let styles = self.zoomed.as_ref().unwrap_or(&self.styles);
             self.places.take();
+            self.rect_asks.set(0);
             let old = self.layout.take();
             self.layout = if self.boxless {
                 self.placed.clear();
@@ -2609,7 +2628,7 @@ impl Core {
     /// The corner of an element's content box, in viewport coordinates.
     pub(crate) fn content_origin(&self, n: NodeId) -> Option<(f32, f32)> {
         let (f, ..) = self.fragment_of(n)?;
-        let r = *self.rects().get(&n)?;
+        let r = self.rect_of(n)?;
         let side = |i: usize| f.style.border(i) + f.padding[i];
         Some((r.x0 + side(3) - self.scroll.page.0, r.y0 + side(0) - self.scroll.page.1))
     }
@@ -2798,7 +2817,7 @@ impl Core {
             let edge = |i: usize| f.style.border(i) + f.padding[i];
             let content = Rect { x0: edge(3), y0: edge(0), x1: f.w - edge(1), y1: f.h - edge(2) };
             let whole = Rect::new(x, y, f.w, f.h);
-            let seen = self.rects().get(&outer).copied()?;
+            let seen = self.rect_of(outer)?;
             let mut res = std::mem::take(&mut self.res);
             let l = rustium_paint::svg_boxes(&self.doc, self.zoomed.as_ref().unwrap_or(&self.styles), outer, &content, &mut self.env.fonts.borrow_mut(), &mut res);
             self.res = res;
@@ -2949,6 +2968,41 @@ impl Core {
     /// The bounding box of every element that has one, in page coordinates and
     /// with transforms applied.
     pub fn element_rects(&self) -> HashMap<NodeId, Rect> {
+        self.rects_with(u128::MAX)
+    }
+    /// The bounding box of an element. The first few who ask don't have all
+    /// others found.
+    pub(crate) fn rect_of(&self, n: NodeId) -> Option<Rect> {
+        let asked = self.rect_asks.get();
+        if self.rects.borrow().is_some() || asked > 8 || !self.stands_alone(n) {
+            self.rect_asks.set(0);
+            return self.rects().get(&n).copied();
+        }
+        self.rect_asks.set(asked + 1);
+        self.rects_with(rustium_layout::bit_of(n)).get(&n).copied()
+    }
+    /// Whether no blocks inside an element change its bounding box.
+    fn stands_alone(&self, n: NodeId) -> bool {
+        let is_inline = |s: &rustium_css::ComputedStyle| s.display.is_inline_box() || s.display == Display::Contents;
+        let mut all: Vec<NodeId> = vec![n];
+        let mut at = 0;
+        while let Some(&k) = all.get(at) {
+            at += 1;
+            match self.styles.get(k) {
+                Some(s) if is_inline(s) => all.extend_from_slice(&self.doc.flat_children(k)),
+                Some(s) if k != n && !s.display.is_inline_level() && !s.is_floating() && !s.is_out_of_flow() => return false,
+                _ => {}
+            }
+            if all.len() > 50 {
+                return false;
+            }
+        }
+        true
+    }
+    /// The bounding boxes of all elements, or if not all bits are wanted of
+    /// some that have one of them, but then without what blocks in inline
+    /// elements do.
+    fn rects_with(&self, bits: u128) -> HashMap<NodeId, Rect> {
         fn union(a: Rect, b: Rect) -> Rect {
             Rect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) }
         }
@@ -2969,8 +3023,12 @@ impl Core {
             fixed: (f32, f32),
             scroll: &HashMap<NodeId, (f32, f32)>,
             out: &mut Boxes,
+            bits: u128,
         ) {
             for c in children {
+                if bits != u128::MAX && c.node.map_or(0, rustium_layout::bit_of) & bits == 0 && !c.children.may_have(bits) && !c.foreign.may_have(bits) {
+                    continue;
+                }
                 let (x, y) = if c.fixed { (fixed.0 + c.x, fixed.1 + c.y) } else { (x + c.x, y + c.y) };
                 let is_box = !matches!(c.kind, FragmentKind::Text(_) | FragmentKind::Shape(_));
                 let r = Rect::new(x, y, c.w, c.h);
@@ -2988,15 +3046,17 @@ impl Core {
                 }
                 let scrolled = c.node.filter(|_| is_box).and_then(|n| scroll.get(&n)).copied().unwrap_or_default();
                 let below = if is_box && inner != Space::IDENTITY || !c.style.raw.is_empty() { space_below(&c.style, &r, inner) } else { inner };
-                visit(page, &c.children, (x - scrolled.0, y - scrolled.1), &below, fixed, scroll, out);
-                if let (false, Some(n)) = (c.foreign.is_empty(), c.node) {
+                if bits == u128::MAX || c.children.may_have(bits) {
+                    visit(page, &c.children, (x - scrolled.0, y - scrolled.1), &below, fixed, scroll, out, bits);
+                }
+                if let (true, Some(n)) = (c.foreign.may_have(bits), c.node) {
                     let edge = |i: usize| c.style.border(i) + c.padding[i];
                     let content = Rect { x0: x + edge(3), y0: y + edge(0), x1: x + c.w - edge(1), y1: y + c.h - edge(2) };
                     let spaces: HashMap<_, _> = rustium_paint::foreign_spaces(page.0, page.1, n, &content).into_iter().collect();
                     for k in &c.foreign {
                         if let Some(m) = k.node.and_then(|n| spaces.get(&n)) {
                             let m = below.then(Space::from(*m));
-                            visit(page, std::slice::from_ref(k), (0.0, 0.0), &m, fixed, scroll, out);
+                            visit(page, std::slice::from_ref(k), (0.0, 0.0), &m, fixed, scroll, out, bits);
                         }
                     }
                 }
@@ -3004,7 +3064,10 @@ impl Core {
         }
         let mut found = HashMap::default();
         if let Some(l) = &self.layout {
-            visit((&self.doc, self.zoomed.as_ref().unwrap_or(&self.styles)), &l.children, (0.0, 0.0), &Space::IDENTITY, self.scroll.page, &self.scroll.elements, &mut found);
+            visit((&self.doc, self.zoomed.as_ref().unwrap_or(&self.styles)), &l.children, (0.0, 0.0), &Space::IDENTITY, self.scroll.page, &self.scroll.elements, &mut found, bits);
+        }
+        if bits != u128::MAX {
+            return found.into_iter().map(|(n, f)| (n, f.rect)).collect();
         }
         // Blocks inside an inline element belong to its area, along with the
         // rest of the line they interrupt.
@@ -3168,12 +3231,17 @@ pub(crate) struct Places {
     /// For each fragment its parent, and which child it is there.
     up: Vec<(u32, u32)>,
     first: HashMap<NodeId, u32>,
-    /// All fragments of each node, once somebody has asked a second time.
+    /// All fragments of each node, once many have asked.
     pieces: HashMap<NodeId, Vec<u32>>,
-    asked: bool,
+    /// How often somebody has asked. The first few have a look themselves.
+    asked: u32,
 }
 
 impl Places {
+    fn is_early(&mut self) -> bool {
+        self.asked += 1;
+        self.asked < 9
+    }
     fn add(&mut self, f: &Fragment, parent: u32, i: u32) {
         let me = self.up.len() as u32;
         self.up.push((parent, i));
@@ -3198,14 +3266,28 @@ impl Places {
 }
 
 impl Core {
-    /// The fragments of a node, with their places in the viewport, if it is
-    /// worth to know them all: not for the first who asks. Fixed boxes stay
-    /// where they are if `fixed` says so.
+    /// The fragments of a node, with their places in the viewport. Fixed boxes
+    /// stay where they are if `fixed` says so.
     pub(crate) fn pieces_of(&self, n: NodeId, fixed: bool) -> Option<Vec<(&Fragment, f32, f32)>> {
         let root = self.layout.as_ref()?;
         let mut all = self.places.borrow_mut();
-        if !std::mem::replace(&mut all.asked, true) {
-            return None;
+        if all.pieces.is_empty() && all.is_early() {
+            type At = (f32, f32);
+            fn find<'a>(f: &'a Fragment, (x, y): At, n: NodeId, fixed: bool, scroll: &HashMap<NodeId, At>, out: &mut Vec<(&'a Fragment, f32, f32)>) {
+                if f.node == Some(n) || f.split == Some(n) {
+                    out.push((f, x, y));
+                }
+                if !f.children.may_have(rustium_layout::bit_of(n)) {
+                    return;
+                }
+                let (sx, sy) = f.node.and_then(|n| scroll.get(&n).copied()).unwrap_or_default();
+                for c in &f.children {
+                    find(c, if fixed && c.fixed { (c.x, c.y) } else { (x + c.x - sx, y + c.y - sy) }, n, fixed, scroll, out);
+                }
+            }
+            let mut out = Vec::new();
+            find(root, (-self.scroll.page.0, -self.scroll.page.1), n, fixed, &self.scroll.elements, &mut out);
+            return Some(out);
         }
         if all.up.is_empty() {
             all.add(root, 0, 0);
@@ -3235,6 +3317,18 @@ impl Core {
     pub(crate) fn fragment_of(&self, n: NodeId) -> Option<(&Fragment, f32, f32)> {
         let root = self.layout.as_ref()?;
         let mut all = self.places.borrow_mut();
+        if all.up.is_empty() && all.is_early() {
+            fn find(f: &Fragment, (x, y): (f32, f32), n: NodeId) -> Option<(&Fragment, f32, f32)> {
+                if f.node == Some(n) && !matches!(f.kind, FragmentKind::Text(_)) {
+                    return Some((f, x, y));
+                }
+                if !f.children.may_have(rustium_layout::bit_of(n)) {
+                    return None;
+                }
+                f.children.iter().find_map(|c| find(c, (x + c.x, y + c.y), n))
+            }
+            return find(root, (root.x, root.y), n);
+        }
         if all.up.is_empty() {
             all.add(root, 0, 0);
         }

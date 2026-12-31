@@ -17,6 +17,10 @@ struct List {
     marks: Cell<u8>,
     /// The area that all of these take, if that is known.
     area: Cell<Option<Area>>,
+    /// The same without what is drawn outside of boxes.
+    tight: Cell<Option<Area>>,
+    /// Bits for the nodes and styles somewhere in these, or 0 if not known.
+    who: Cell<u128>,
 }
 
 /// Left, top, right and bottom from the corner of the box around, or infinite
@@ -40,6 +44,15 @@ pub mod marks {
     pub const SKIPS: u8 = 32;
     /// `scroll-initial-target`
     pub const INITIAL: u8 = 64;
+}
+
+/// The bit of a node in [`Kids::may_have`].
+pub fn bit_of(n: rustium_dom::NodeId) -> u128 {
+    1 << (n.0.wrapping_mul(0x9e37_79b1) >> 25)
+}
+/// The same for a style.
+pub fn bit_of_style(s: *const crate::ComputedStyle) -> u128 {
+    1 << ((s as usize as u64 >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 57)
 }
 
 impl Fragment {
@@ -71,10 +84,33 @@ impl Fragment {
         let a = self.area();
         (a[2] < f32::INFINITY).then_some(a)
     }
+    /// The area that the boxes in this one take, clipped or not, from its own
+    /// corner, and `None` if some of them are not easily placed.
+    pub fn tight(&self) -> Option<[f32; 4]> {
+        let a = self.tight_area();
+        (a[2] < f32::INFINITY).then_some(a)
+    }
+    fn tight_area(&self) -> Area {
+        if self.fixed || self.stuck != (0.0, 0.0) || self.beyond.is_some() || !self.foreign.is_empty() || self.style.is_transformed() {
+            return ANYWHERE;
+        }
+        let mut a = [0.0, 0.0, self.w, self.h];
+        let kids = self.children.0.as_ref().map(|l| {
+            l.tight.get().unwrap_or_else(|| {
+                let t = l.sum(Fragment::tight_area);
+                l.tight.set(Some(t));
+                t
+            })
+        });
+        for b in self.flow.into_iter().chain(kids) {
+            a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+        }
+        a
+    }
     fn area(&self) -> Area {
         let s = &*self.style;
         let drawn_outside = matches!(self.kind, FragmentKind::Replaced(_)) && !s.clips();
-        if self.fixed || drawn_outside || self.beyond.is_some() || !self.foreign.is_empty() || s.is_transformed() {
+        if self.fixed || drawn_outside || self.beyond.is_some() || !self.foreign.is_empty() || s.is_transformed() || !s.raw.is_empty() && s.raw("border-shape").is_some() {
             return ANYWHERE;
         }
         let more = if matches!(self.kind, FragmentKind::Text(_)) { s.text.font_size } else { 0.0 };
@@ -95,6 +131,20 @@ impl Fragment {
     }
 }
 
+impl List {
+    fn sum(&self, of: impl Fn(&Fragment) -> Area) -> Area {
+        let mut a = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for f in &self.all {
+            let b = of(f);
+            a = [a[0].min(f.x + b[0]), a[1].min(f.y + b[1]), a[2].max(f.x + b[2]), a[3].max(f.y + b[3])];
+            if a[2] == f32::INFINITY {
+                return ANYWHERE;
+            }
+        }
+        a
+    }
+}
+
 const NONE: &Vec<Fragment> = &Vec::new();
 
 impl Kids {
@@ -108,18 +158,22 @@ impl Kids {
     fn area(&self) -> Option<Area> {
         let l = self.0.as_ref()?;
         if l.area.get().is_none() {
-            let mut a = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-            for f in &l.all {
-                let b = f.area();
-                a = [a[0].min(f.x + b[0]), a[1].min(f.y + b[1]), a[2].max(f.x + b[2]), a[3].max(f.y + b[3])];
-                if a[2] == f32::INFINITY {
-                    a = ANYWHERE;
-                    break;
-                }
-            }
-            l.area.set(Some(a));
+            l.area.set(Some(l.sum(Fragment::area)));
         }
         l.area.get().filter(|_| !l.all.is_empty())
+    }
+    /// Whether something in these may be of one of some nodes or have one of
+    /// some styles, by their bits. If not, there is no need to look.
+    pub fn may_have(&self, bits: u128) -> bool {
+        self.who() & bits != 0
+    }
+    fn who(&self) -> u128 {
+        let Some(l) = &self.0 else { return 0 };
+        if l.who.get() == 0 {
+            let of = |f: &Fragment| f.node.map_or(0, bit_of) | f.split.map_or(0, bit_of) | f.of.map_or(0, |o| bit_of(o.0)) | bit_of_style(Rc::as_ptr(&f.style)) | f.children.who() | f.foreign.who();
+            l.who.set(l.all.iter().fold(0, |m, f| m | of(f)));
+        }
+        l.who.get()
     }
     fn marks(&self) -> u8 {
         let Some(l) = &self.0 else { return 0 };
@@ -150,12 +204,14 @@ impl DerefMut for Kids {
         let l = Rc::make_mut(self.0.get_or_insert_with(Rc::default));
         l.marks.set(0);
         l.area.set(None);
+        l.tight.set(None);
+        l.who.set(0);
         &mut l.all
     }
 }
 impl From<Vec<Fragment>> for Kids {
     fn from(l: Vec<Fragment>) -> Kids {
-        Kids((!l.is_empty()).then(|| Rc::new(List { all: l, marks: Cell::new(0), area: Cell::new(None) })))
+        Kids((!l.is_empty()).then(|| Rc::new(List { all: l, ..Default::default() })))
     }
 }
 impl FromIterator<Fragment> for Kids {

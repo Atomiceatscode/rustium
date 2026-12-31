@@ -126,6 +126,10 @@ pub struct BoxNode {
     pub(crate) is_marker: bool,
     pub(crate) collapsed: Option<Rc<Collapsed>>,
     pub(crate) intrinsic: Cell<Option<crate::Intrinsic>>,
+    /// The same without a look at its own width properties.
+    pub(crate) inner: Cell<Option<crate::Intrinsic>>,
+    /// The text in it, ready to be put on lines.
+    pub(crate) pieces: std::cell::RefCell<Option<Rc<Vec<crate::inline::Segment>>>>,
     /// The frame that the style is about, once that is settled.
     pub(crate) frame: Turn,
     pub(crate) settled: bool,
@@ -139,10 +143,12 @@ pub struct BoxNode {
     /// Neither counters nor quotes connect what is in the element with
     /// anything around it.
     pub(crate) tight: bool,
+    /// The same but for its own place in a list.
+    pub(crate) item: bool,
 }
 
 /// How far apart the numbers of boxes are, so that others can come between.
-pub(crate) const STEP: u32 = 64;
+pub(crate) const STEP: u32 = 4096;
 
 /// Copies of what an inline container has in it with the style of its first
 /// line, all in one more inline box.
@@ -199,6 +205,8 @@ pub struct BoxTree {
     pub(crate) parents: HashMap<BoxId, BoxId>,
     /// The forms of the operators in formulas.
     pub(crate) forms: HashMap<BoxId, crate::operators::Form>,
+    /// Whether some element has no dots because it is edited.
+    pub(crate) dots_gone: bool,
 }
 
 /// Elements nested deeper than this are not rendered, which bounds recursion.
@@ -214,13 +222,16 @@ pub(crate) fn is_tick(doc: &Document, n: NodeId) -> bool {
 impl BoxTree {
     /// Turns off the dots of an element, as nothing is hidden from who edits it.
     pub(crate) fn show_all(&mut self, n: NodeId) {
+        for i in self.dotted(n) {
+            self.dots_gone = true;
+            Rc::make_mut(&mut self.nodes[i].style).text_overflow = TextOverflow::Clip;
+        }
+    }
+    /// The boxes of an element that may have dots for what does not fit.
+    pub(crate) fn dotted(&self, n: NodeId) -> Vec<usize> {
         let own: Vec<usize> = (0..self.nodes.len()).filter(|&i| self.nodes[i].node == Some(n) && self.nodes[i].of.is_none()).collect();
         let kids = own.iter().flat_map(|&i| self.nodes[i].children.iter().map(|k| k.0 as usize)).filter(|&i| self.nodes.get(i).is_some_and(|b| b.node.is_none()));
-        for i in kids.chain(own.iter().copied()).collect::<Vec<_>>() {
-            if self.nodes[i].style.text_overflow != TextOverflow::Clip {
-                Rc::make_mut(&mut self.nodes[i].style).text_overflow = TextOverflow::Clip;
-            }
-        }
+        kids.chain(own.iter().copied()).filter(|&i| self.nodes[i].style.text_overflow != TextOverflow::Clip).collect()
     }
     pub fn get(&self, id: BoxId) -> &BoxNode {
         let i = id.0 as usize;
@@ -235,9 +246,10 @@ impl BoxTree {
     fn number(&mut self, root: BoxId) {
         let mut left = vec![root];
         let mut next = 1;
+        let step = if self.nodes.len() < 500_000 { STEP } else { 64 };
         while let Some(id) = left.pop() {
             self.get_mut(id).order = next;
-            next += STEP;
+            next += step;
             let b = self.get(id);
             let [start, end] = b.style.text.course().inline_sides();
             if (start == RIGHT || start == BOTTOM) && !matches!(b.kind, BoxKind::Text(_)) {
@@ -270,9 +282,9 @@ impl BoxTree {
     }
     /// Makes the boxes of an element anew, at the end, if it has just one that
     /// holds the others.
-    pub(crate) fn remake(&mut self, doc: &Document, styles: &StyleTree, bars: &crate::Scrollbars, derived: &mut crate::again::Derived, n: NodeId, depth: usize) -> Option<BoxId> {
+    pub(crate) fn remake(&mut self, doc: &Document, styles: &StyleTree, bars: &crate::Scrollbars, derived: &mut crate::again::Derived, reuse: Option<&crate::patch::Reuse>, n: NodeId, depth: usize) -> Option<BoxId> {
         let tree = std::mem::take(self);
-        let mut b = Builder { doc, styles, tree, counters: HashMap::default(), quote_depth: 0, on_top: false, bars, kept: 0, groups: Vec::new(), derived, low: usize::MAX };
+        let mut b = Builder { doc, styles, tree, counters: HashMap::default(), quote_depth: 0, on_top: false, bars, kept: 0, groups: Vec::new(), derived, low: usize::MAX, listed: usize::MAX, reuse };
         let mut out = Vec::new();
         b.element(n, &mut out, depth);
         *self = b.tree;
@@ -313,7 +325,7 @@ impl BoxTree {
         derived.turn();
         let root = doc.document_element()?;
         let mut b =
-            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::default(), quote_depth: 0, on_top: false, bars, kept: 0, groups: Vec::new(), derived, low: usize::MAX };
+            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::default(), quote_depth: 0, on_top: false, bars, kept: 0, groups: Vec::new(), derived, low: usize::MAX, listed: usize::MAX, reuse: None };
         let mut out = Vec::new();
         b.element(root, &mut out, 0);
         let root = *out.first()?;
@@ -362,6 +374,10 @@ struct Builder<'a> {
     groups: Vec<(NodeId, Vec<BoxId>)>,
     /// The least depth of the counters that were used since this was reset.
     low: usize,
+    /// What it would be without what the last element is in a list.
+    listed: usize,
+    /// Tells which of the boxes that there were can stay.
+    reuse: Option<&'a crate::patch::Reuse<'a>>,
 }
 
 /// One nested instance of a counter (CSS Lists 3 §4).
@@ -394,12 +410,24 @@ pub(crate) fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>
         center_content: false,
         of: None,
         intrinsic: Cell::new(None),
+        inner: Cell::new(None),
+        pieces: Default::default(),
         frame: Turn::default(),
         order: 0,
         split: None,
         said: 0,
         settled: false,
         tight: false,
+        item: false,
+    }
+}
+
+impl BoxNode {
+    /// Its widths are not what they were.
+    pub(crate) fn unmeasure(&self) {
+        self.intrinsic.set(None);
+        self.inner.set(None);
+        self.pieces.take();
     }
 }
 
@@ -613,15 +641,47 @@ impl Builder<'_> {
         s.set_raw("contain", Some(all.into()));
     }
 
+    /// Whether the box of an element can stay where it now is in a list.
+    fn stays(&mut self, n: NodeId, id: BoxId, depth: usize) -> bool {
+        let b = self.tree.get(id);
+        if b.tight {
+            return true;
+        }
+        let (style, old) = (b.style.clone(), b.marker.clone());
+        if style.text.list_style_inside || ["ol", "ul", "menu", "dir"].iter().any(|t| self.doc.is_html(n, t)) {
+            return false;
+        }
+        let was = self.counters.get("list-item").and_then(|c| c.last()).map(|c| (c.depth, c.value));
+        let Some(was) = was.filter(|w| w.0 >= self.kept) else { return false };
+        let low = self.low;
+        self.count_items(n, &style, depth);
+        let new = if style.is_list_item() { self.marker(Some(n), &style) } else { None };
+        let same = match (&new, &old) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Rc::ptr_eq(&a.style, &b.style) && a.content == b.content && a.image == b.image,
+            _ => false,
+        };
+        if !same {
+            self.low = low;
+            if let Some(c) = self.counters.get_mut("list-item").and_then(|c| c.last_mut()) {
+                c.value = was.1;
+            }
+        }
+        same
+    }
+
     fn own_element(&mut self, n: NodeId, out: &mut Vec<BoxId>, depth: usize) {
         let before = std::mem::replace(&mut self.low, usize::MAX);
+        let listed = std::mem::replace(&mut self.listed, usize::MAX);
         let start = out.len();
         self.element_boxes(n, out, depth);
         if let [one] = out[start..] {
             let b = self.tree.get_mut(one);
-            b.tight = self.low > depth && b.node == Some(n);
+            b.item = self.low > depth && b.node == Some(n);
+            b.tight = b.item && self.listed > depth;
         }
-        self.low = self.low.min(before);
+        self.low = self.low.min(before).min(self.listed);
+        self.listed = listed;
     }
     fn element_boxes(&mut self, n: NodeId, out: &mut Vec<BoxId>, depth: usize) {
         let Some(e) = self.doc.element(n) else { return };
@@ -651,7 +711,9 @@ impl Builder<'_> {
             self.scoped(n, &mut style);
         }
         self.count(&style, depth);
+        let low = self.low;
         self.count_items(n, &style, depth);
+        self.listed = std::mem::replace(&mut self.low, low);
         if !self.groups.is_empty() {
             self.scroll_marker(n, depth);
         }
@@ -803,7 +865,9 @@ impl Builder<'_> {
         }
         if control.is_none() && !skips {
             if style.is_list_item() && !e.is_html("button") {
+                let low = self.low;
                 marker = self.marker(Some(n), &style);
+                self.listed = self.listed.min(std::mem::replace(&mut self.low, low));
                 if style.text.list_style_inside || style.display == Display::Inline {
                     marker = marker.and_then(|m| self.inside_marker(m, &mut kids));
                 }
@@ -834,7 +898,10 @@ impl Builder<'_> {
                 match &self.doc.node(c).data {
                     NodeData::Text(_) if labelled => {}
                     NodeData::Text(t) => self.text(t, &style, Some(c), &mut kids),
-                    NodeData::Element(_) => self.element(c, &mut kids, depth + 1),
+                    NodeData::Element(_) => match self.reuse.and_then(|r| r.known(&self.tree, self.doc, self.styles, n, c)) {
+                        Some(k) if self.stays(c, k, depth + 1) => kids.push(k),
+                        _ => self.element(c, &mut kids, depth + 1),
+                    },
                     _ => {}
                 }
             }

@@ -57,7 +57,7 @@ pub(super) fn own_keys(vm: &mut Vm, o: ObjId, class: u32) -> Res<Vec<PropKey>> {
 pub(crate) fn client_rect(core: &mut Core, n: NodeId) -> Option<Rect> {
     core.update_for(n);
     let (sx, sy) = core.scroll.page;
-    let known = core.rects().get(&n).copied();
+    let known = core.rect_of(n);
     let r = known.or_else(|| core.shape_rect(n))?;
     Some(Rect { x0: r.x0 - sx, y0: r.y0 - sy, x1: r.x1 - sx, y1: r.y1 - sy })
 }
@@ -407,7 +407,7 @@ fn offset_size(core: &mut Core, n: NodeId) -> (f32, f32) {
     core.update_for(n);
     match fragment(core, n) {
         Some((f, ..)) if !is_inline(f) => (f.w, f.h),
-        _ => core.rects().get(&n).map_or((0.0, 0.0), |r| (r.w(), r.h())),
+        _ => core.rect_of(n).map_or((0.0, 0.0), |r| (r.w(), r.h())),
     }
 }
 

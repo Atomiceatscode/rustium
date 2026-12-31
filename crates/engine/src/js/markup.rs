@@ -60,7 +60,7 @@ pub(super) fn context_of(core: &Core, n: NodeId) -> Option<NodeId> {
         NodeData::Element(_) => Some(n),
         NodeData::Shadow(s) => Some(s.host),
         NodeData::Fragment if doc.inert.contains(&n) => {
-            (0..doc.len()).map(|i| NodeId(i as u32)).find(|&t| doc.element(t).is_some_and(|e| e.template == Some(n)))
+            doc.template_of(n)
         }
         _ => None,
     }

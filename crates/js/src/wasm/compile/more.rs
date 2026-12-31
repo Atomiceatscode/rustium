@@ -356,10 +356,8 @@ impl Compiler<'_> {
             0x0b => self.store(Op::Store128, V128, 4)?,
             0x0c => {
                 let v = u128::from_le_bytes(self.r.fixed()?);
-                let to = self.sp;
-                self.emit(Op::Const, to, 0, 0, v as u64);
-                self.emit(Op::Const, to + 1, 0, 0, (v >> 64) as u64);
-                self.push(V128);
+                self.emit(Op::Const2, 0, 0, 0, v as u64);
+                self.define(V128, Op::Unreachable, 0, 0, (v >> 64) as u64);
             }
             0x0d => {
                 let l: [u8; 16] = self.r.fixed()?;

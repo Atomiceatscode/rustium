@@ -45,7 +45,7 @@ pub use palette::FontNames;
 pub use fonts::{ColorLayer, FaceId, FontContext, FontMetrics, Glyph, PageUnits, ShapedText, WebFont, WebFontSource};
 pub use rustybuzz::ttf_parser::OutlineBuilder;
 
-pub use kids::{marks, Kids};
+pub use kids::{bit_of, bit_of_style, marks, Kids};
 use boxes::ControlSize;
 pub use decor::{decoration, Decoration, LineLook, Marks, UnderlinePlace};
 use rustium_css::flow::Turn;
@@ -462,6 +462,7 @@ pub fn layout_document(
     mut old: Option<Fragment>,
 ) -> Option<Fragment> {
     placed.clear();
+    kept.catch_up();
     let all = styles;
     let view = (width, height);
     let quirks = doc.quirks == QuirksMode::Quirks;
@@ -771,13 +772,26 @@ fn flow_area(f: &Fragment, blocks: Option<f32>, padded: bool, cw: f32, ch: Optio
 
 /// What can be scrolled to in a box, given the edges of its padding.
 fn scrollable_area(f: &Fragment, [l, t, r, b]: [f32; 4]) -> [f32; 4] {
-    let (mut w, mut h) = (r, b);
+    let (mut x, mut y, mut w, mut h) = (l, t, r, b);
+    // Some are filled from the other end, and scroll that way.
+    let way = f.style.flex_direction;
+    let flex = matches!(f.style.display, Display::Flex | Display::InlineFlex);
+    let left = f.style.text.rtl != (flex && way == FlexDirection::RowReverse);
+    let up = flex && way == FlexDirection::ColumnReverse;
     for c in f.children.iter().filter(|c| !c.style.is_out_of_flow()) {
         let (dx, dy) = if c.style.position == Position::Relative { relative_offset(&c.style, r - l, None) } else { (0.0, 0.0) };
-        w = w.max(c.x - dx + c.w + c.margin[RIGHT] + f.padding[RIGHT]);
-        h = h.max(c.y - dy + c.h + c.margin[BOTTOM] + f.padding[BOTTOM]);
+        if left {
+            x = x.min(c.x - dx - c.margin[LEFT] - f.padding[LEFT]);
+        } else {
+            w = w.max(c.x - dx + c.w + c.margin[RIGHT] + f.padding[RIGHT]);
+        }
+        if up {
+            y = y.min(c.y - dy - c.margin[TOP] - f.padding[TOP]);
+        } else {
+            h = h.max(c.y - dy + c.h + c.margin[BOTTOM] + f.padding[BOTTOM]);
+        }
     }
-    [l, t, w, h]
+    [x, y, w, h]
 }
 
 fn relative_offset(s: &ComputedStyle, cbw: f32, cbh: Option<f32>) -> (f32, f32) {
@@ -1520,8 +1534,8 @@ impl<'a> Layouter<'a> {
                 }
                 let anchors = anchors.get_or_insert_with(|| self.anchors_in(f, f.style.turn.inverse()));
                 let mut scene = anchor::Scene { anchors, around: [l, t, r, b], rtl, page: None };
-                if let Some(all) = scrollable.filter(|_| p.area.is_none() && self.has_anchor(p.id, &scene)) {
-                    scene.around = all;
+                if let Some(all) = scrollable.filter(|_| area.iter().any(|v| !v.is_finite()) || p.area.is_none()).filter(|_| self.has_anchor(p.id, &scene)) {
+                    scene.around = std::array::from_fn(|i| if p.area.is_some_and(|a| a[i].is_finite()) { area[i] } else { all[i] });
                 }
                 let a = self.layout_anchored(p, &scene);
                 self.add_anchors(anchors, &a);
@@ -1953,7 +1967,7 @@ impl<'a> Layouter<'a> {
     fn intrinsic(&mut self, id: BoxId) -> (f32, f32) {
         let b = self.tree.get(id);
         let heights = Some((self.basis, self.forced));
-        if let Some(i) = b.intrinsic.get().filter(|i| i.heights.is_none() || i.heights == heights) {
+        if let Some(i) = b.intrinsic.get().filter(|i| i.heights == heights || i.heights.is_none() && self.forced.is_none()) {
             self.asked |= i.heights.is_some();
             return i.widths;
         }
@@ -2092,6 +2106,19 @@ impl<'a> Layouter<'a> {
 
     /// Border-box widths from content alone, ignoring the width properties.
     fn content_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
+        let b = self.tree.get(id);
+        let heights = Some((self.basis, self.forced));
+        if let Some(i) = b.inner.get().filter(|i| i.heights == heights || i.heights.is_none() && self.forced.is_none()) {
+            self.asked |= i.heights.is_some();
+            return i.widths;
+        }
+        let before = std::mem::replace(&mut self.asked, false);
+        let widths = self.find_content_intrinsic(id);
+        b.inner.set(Some(Intrinsic { widths, heights: heights.filter(|_| self.asked) }));
+        self.asked |= before;
+        widths
+    }
+    fn find_content_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
         let b = self.tree.get(id);
         if matches!(b.kind, BoxKind::Replaced(_) | BoxKind::Turned(_)) {
             return self.widths_inside(id);

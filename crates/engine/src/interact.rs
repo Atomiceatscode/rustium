@@ -1291,10 +1291,18 @@ pub(crate) fn set_focus(vm: &mut Vm, n: Option<NodeId>) {
     core_.pointer.edited = false;
     for f in old.into_iter().chain(n) {
         for a in core_.ancestors(Some(f)) {
-            core_.touch_feature(a, Feature::Focus);
+            core_.touch_styles(|s, t, _| s.touch(t, a, Feature::Focus));
         }
     }
-    core_.mark(Dirty::Layout);
+    // Text that is edited shows without dots, and what has the focus is never
+    // left out.
+    let matters = |a: NodeId| {
+        core_.styles.get(a).is_some_and(|s| s.text_overflow != rustium_css::style::TextOverflow::Clip || s.content_visibility() != rustium_css::style::Skipping::Never)
+    };
+    if old.into_iter().chain(n).any(|f| core_.ancestors(Some(f)).into_iter().any(matters)) {
+        core_.mark(Dirty::Layout);
+    }
+    core_.canvas_changed = true;
     if let Some(o) = old.filter(|&o| core(vm).in_page(o)) {
         // Nothing has the focus while the old element is told.
         core(vm).focused = None;

@@ -153,7 +153,8 @@ function transfers(o, how) {
 extend(global, {
   structuredClone(value, options = {}) {
     need(arguments, 1, 'structuredClone', 'Window');
-    return clone(value, transfers(options, "'structuredClone' on 'Window'"));
+    const plain = arguments.length < 2 ? N.copyPlain(value) : undefined;
+    return plain !== undefined ? plain : clone(value, transfers(options, "'structuredClone' on 'Window'"));
   },
 });
 copies('Blob', (v) => v instanceof Blob && !(v instanceof File), (b, put) => { put(b.type); put.raw(join([blobBytes(b)]).buffer); }, (get) => new Blob(SECRET, { type: get(), bytes: new Uint8Array(get.raw()) }));

@@ -1664,6 +1664,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(Value::Undefined)
         }),
         M::Fn("kind", 1, kind),
+        M::Fn("copyPlain", 1, |vm, _, args| Ok(vm.copy_plain(arg(args, 0)).unwrap_or(Value::Undefined))),
         // Gives an object a property of its own, whatever its prototype has.
         M::Fn("give", 3, |vm, _, args| {
             let Value::Obj(o) = arg(args, 0) else { return Ok(Value::Undefined) };

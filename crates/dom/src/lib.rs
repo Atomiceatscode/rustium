@@ -425,6 +425,8 @@ pub struct Document {
     /// Shadow roots whose markup says that they have another registry of
     /// custom elements than their document.
     pub marked: HashSet<NodeId>,
+    /// The `template` element of each of these.
+    templates: HashMap<NodeId, NodeId>,
     /// The document that these are in.
     pub inert_document: Option<NodeId>,
     /// The text nodes that are CDATA sections.
@@ -492,6 +494,7 @@ impl Document {
             moving: None,
             loose: Vec::new(),
             inert: HashSet::default(),
+            templates: HashMap::default(),
             inert_document: None,
             cdata: HashSet::default(),
             grown: Vec::new(),
@@ -511,6 +514,9 @@ impl Document {
         let id = NodeId(self.nodes.len() as u32);
         if let NodeData::Element(e) = &data {
             self.has_math |= e.ns == Namespace::MathMl;
+            if let Some(t) = e.template {
+                self.templates.insert(t, id);
+            }
             if let Some(v) = e.attr("id") {
                 self.ids.entry(v.to_string()).or_default().push(id);
                 self.namings += 1;
@@ -549,6 +555,16 @@ impl Document {
         }
     }
 
+    /// The `template` element that a fragment has the contents of.
+    pub fn template_of(&self, contents: NodeId) -> Option<NodeId> {
+        self.templates.get(&contents).copied().filter(|&n| self.element(n).is_some_and(|e| e.template == Some(contents)))
+    }
+    /// The contents of all `template` elements.
+    pub fn templates(&self) -> Vec<NodeId> {
+        let mut all: Vec<NodeId> = self.templates.keys().copied().filter(|&t| self.template_of(t).is_some()).collect();
+        all.sort_unstable_by_key(|n| n.0);
+        all
+    }
     fn keep_inert(&mut self, contents: Option<NodeId>) {
         if contents.is_some() && self.inert_document.is_none() {
             self.inert_document = Some(self.create(NodeData::Document));
@@ -811,6 +827,7 @@ impl Document {
         self.sized_by.retain(|a, b| stays(a) && stays(b));
         self.xml.retain(stays);
         self.inert.retain(stays);
+        self.templates.retain(|t, n| stays(t) && stays(n));
         self.marked.retain(stays);
         self.cdata.retain(stays);
         self.loose.retain(|l| stays(&l.0) && stays(&l.1));
@@ -1149,6 +1166,11 @@ impl Document {
                 n.place.set(i as u32);
                 return i;
             }
+        }
+        // Nodes get added at the end, and often leave soon.
+        if list.last() == Some(&id) {
+            n.place.set(list.len() as u32 - 1);
+            return list.len() - 1;
         }
         for (i, &c) in list.iter().enumerate() {
             self.node(c).place.set(i as u32);

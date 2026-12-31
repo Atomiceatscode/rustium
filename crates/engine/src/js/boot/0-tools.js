@@ -81,27 +81,28 @@ const call = (f, self, ...args) => {
   try { return Reflect.apply(f, self, args); } catch (e) { N.report(e); }
 };
 /** An object of a class that iterates over pairs. */
-function pairs(cls, name, list) {
+function pairs(cls, name, list, fixed = false) {
   const proto = Object.create(iteratorPrototype, { [Symbol.toStringTag]: { value: `${name} Iterator`, configurable: true } });
   const state = new WeakMap();
   extend(proto, {
     next() {
       const s = state.get(this);
       if (!s) throw new TypeError('Illegal invocation');
-      const l = list(s.of);
+      const l = s.l ?? list(s.of);
       if (s.i >= l.length) return { value: undefined, done: true };
       const [k, v] = l[s.i++];
       return { value: s.kind === 0 ? k : s.kind === 1 ? v : [k, v], done: false };
     },
   });
-  const make = (of, kind) => { const it = Object.create(proto); state.set(it, { of, kind, i: 0 }); return it; };
+  const make = (of, kind) => { const it = Object.create(proto); state.set(it, { of, kind, i: 0, l: fixed ? list(of) : null }); return it; };
   extend(cls.prototype, {
     entries() { return make(this, 2); },
     keys() { return make(this, 0); },
     values() { return make(this, 1); },
     forEach(callback, self = undefined) {
       if (!callable(callback)) throw new TypeError(`Failed to execute 'forEach' on '${name}': parameter 1 is not of type 'Function'.`);
-      for (let i = 0; i < list(this).length; i++) { const [k, v] = list(this)[i]; Reflect.apply(callback, self, [v, k, this]); }
+      const all = fixed ? list(this) : null;
+      for (let i = 0; ; i++) { const l = all ?? list(this); if (i >= l.length) break; const [k, v] = l[i]; Reflect.apply(callback, self, [v, k, this]); }
     },
   });
   Object.defineProperty(cls.prototype, Symbol.iterator, { value: cls.prototype.entries, writable: true, configurable: true });

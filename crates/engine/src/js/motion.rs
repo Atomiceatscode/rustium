@@ -119,6 +119,8 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             let id = m.add_effect(None);
             Value::Num(id as f64)
         }
+        "effectId" => m.anims.get(&id).and_then(|a| a.effect).map_or(Value::Null, |e| Value::Num(e as f64)),
+        "lost" => m.lost(id).map_or(Value::Null, |e| Value::Num(e as f64)),
         "has" => Value::Bool(m.anims.contains_key(&id)),
         "wrap" => {
             // Kind, name, effect.

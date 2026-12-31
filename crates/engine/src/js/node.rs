@@ -1375,7 +1375,7 @@ fn by_tag(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = node(vm, this)?;
     let name = text(vm, args, 0)?;
     let lower = if is_html_doc(core(vm), n) { name.to_ascii_lowercase() } else { name.clone() };
-    Ok(kept_list(vm, c::HTML_COLLECTION, (n, 0, name.clone()), Items::Tag(n, name, lower)))
+    Ok(kept_list(vm, c::HTML_COLLECTION, (n, if name == lower { 0 } else { 4 }, name.clone()), Items::Tag(n, name, lower)))
 }
 fn by_tag_ns(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = node(vm, this)?;

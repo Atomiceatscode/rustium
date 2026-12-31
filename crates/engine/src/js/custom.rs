@@ -959,15 +959,25 @@ const NATIVES: &[M] = &[
         let form = node_arg(vm, args, 0)?;
         let core = core(vm);
         let c = &core.js.custom;
+        const KEY: &str = "\u{1}sent";
+        if let Some(l) = core.doc.found(form, false, KEY) {
+            return Ok(super::collection::node_list(vm, l));
+        }
         let root = core.doc.root(form);
+        // Elements of scripts become controls without a change to the document.
+        let mut steady = true;
         let list = core.doc.descendants(root).filter(|&n| {
             core.doc.element(n).is_some_and(|e| {
+                steady &= !e.name.contains('-');
                 matches!(&*e.name, "button" | "input" | "select" | "textarea")
                     || html::is_face(e)
                     || c.early.contains(&n) && c.look_up(core.registry_of(n), e).is_some_and(|i| c.defs[i].associated)
             }) && html::shown_form(core, n, n) == Some(form)
         });
-        let list = list.collect();
+        let list: Vec<NodeId> = list.collect();
+        if steady {
+            core.doc.remember(form, false, KEY, &list);
+        }
         Ok(super::collection::node_list(vm, list))
     }),
     M::Fn("comesFrom", 2, super::event::comes_from),

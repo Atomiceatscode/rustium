@@ -23,8 +23,7 @@ pub fn update_selectedcontent(doc: &mut Document) {
         Some(c)
     }
     let mut roots = vec![doc.page];
-    let templates: Vec<NodeId> = (0..doc.len() as u32).filter_map(|i| doc.element(NodeId(i))?.template).collect();
-    roots.extend(templates);
+    roots.extend(doc.templates());
     let selects: Vec<NodeId> = roots.iter().flat_map(|&r| doc.descendants(r).filter(|&n| doc.is_html(n, "select")).collect::<Vec<_>>()).collect();
     for select in selects {
         for target in doc.mirrors(select) {

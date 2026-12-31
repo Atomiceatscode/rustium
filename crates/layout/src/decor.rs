@@ -66,9 +66,31 @@ pub struct Decoration {
     /// The baseline of the element, and what is above it.
     baseline: f32,
     above: f32,
+    by: By,
+}
+
+/// Where the style is that some lines come from.
+#[derive(Clone, Copy, Debug, Default)]
+struct By(usize);
+impl PartialEq for By {
+    fn eq(&self, _: &By) -> bool {
+        true
+    }
 }
 
 impl Decoration {
+    /// Whether it comes from an element with this style, which has to live.
+    pub fn is_by(&self, s: *const ComputedStyle) -> bool {
+        self.by.0 == s as usize
+    }
+    /// The style it comes from is another now, with the same lines.
+    pub fn follow(&mut self, s: &std::rc::Rc<ComputedStyle>) {
+        self.by = By(std::rc::Rc::as_ptr(s) as usize);
+        self.color = s.line_color();
+    }
+    pub fn source(&self) -> *const ComputedStyle {
+        self.by.0 as *const ComputedStyle
+    }
     pub(crate) fn set_baseline(&mut self, y: f32) {
         self.baseline = y;
     }
@@ -182,7 +204,7 @@ pub fn decoration(fonts: &mut FontContext, s: &ComputedStyle) -> Option<Decorati
     };
     Some(Decoration {
         lines: s.text_decoration,
-        color: s.text_decoration_color.unwrap_or_else(|| s.text_stroke().filter(|t| t.1.a > 0).map_or_else(|| s.text_fill(), |t| t.1)),
+        color: s.line_color(),
         look,
         thickness,
         gap: (usual / 2.0).ceil().max(1.0),
@@ -203,6 +225,7 @@ pub fn decoration(fonts: &mut FontContext, s: &ComputedStyle) -> Option<Decorati
         inset: inset_of(s),
         baseline: 0.0,
         above: m.ascent,
+        by: By::default(),
     })
 }
 
@@ -210,7 +233,7 @@ impl Layouter<'_> {
     /// The lines of an element, if it has any.
     pub(crate) fn decoration(&mut self, s: &ComputedStyle) -> Option<Decoration> {
         let above = self.line_metrics(&s.text).ascent;
-        decoration(self.fonts, s).map(|d| Decoration { above, ..d })
+        decoration(self.fonts, s).map(|d| Decoration { above, by: By(s as *const ComputedStyle as usize), ..d })
     }
 
     /// Fits lines from the blocks around some text to the text.

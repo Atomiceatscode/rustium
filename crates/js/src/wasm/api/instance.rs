@@ -175,6 +175,7 @@ impl Vm {
             object: Cell::new(o),
             realm: self.realm,
             imported: Cell::new(0),
+            cells: Default::default(),
             funcs: RefCell::new(vec![None; m.funcs.len()]),
             tables: RefCell::default(),
             memories: RefCell::default(),

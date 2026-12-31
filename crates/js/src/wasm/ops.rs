@@ -23,7 +23,7 @@ pub enum Op {
     Unreachable, Tick, Br, BrIf, BrIfNot, BrNull, BrNonNull, BrTable, Ret, Call, CallOuter, CallTable, CallRef,
     TailCall, TailCallTable, TailCallRef, Throw, ThrowRef,
     // Values.
-    Const, Mov, Mov2, Select, Select2, GlobalGet, GlobalGet2, GlobalSet, GlobalSet2,
+    Const, Const2, Mov, Mov2, Select, Select2, GlobalGet, GlobalGet2, GlobalSet, GlobalSet2,
     // Memory.
     UseMemory, AddOffset, Load8, Load8S32, Load8S64, Load16, Load16S32, Load16S64, Load32, Load32S64, Load64, Store8,
     Store16, Store32, Store64, MemorySize, MemoryGrow, MemoryFill, MemoryCopy, MemoryInit, DataDrop,

@@ -28,7 +28,9 @@ pub(crate) struct Slot {
     /// Slots of `@import`ed sheets, which come before this one's own rules.
     pub imports: Vec<usize>,
     depth: usize,
-    /// The sheet that imports it, and how many of its own imports are not
+    /// The sheet that imports it, or did.
+    parent: Option<usize>,
+    /// The sheet that waits for it, and how many of its own imports are not
     /// there yet.
     importer: Option<usize>,
     /// Something that it imports could not be had.
@@ -61,6 +63,7 @@ impl Core {
             before: Vec::new(),
             imports: Vec::new(),
             depth,
+            parent: None,
             importer: None,
             lacks: false,
             wishes: Default::default(),
@@ -161,6 +164,7 @@ impl Core {
         self.slots[child].before = i.before.clone();
         self.slots[child].charset = self.slots[slot].charset;
         self.slots[slot].imports.push(child);
+        self.slots[child].parent = Some(slot);
         self.slots[child].owner = self.slots[slot].owner;
         let sent = self.request_sheet(child, url);
         self.slots[child].owner = None;
@@ -281,7 +285,7 @@ impl Core {
             None => {
                 // Sheets that are in no tree yet, like new ones of scripts, are
                 // no matter.
-                if let Some(by) = self.slots.iter().position(|s| s.imports.contains(&slot)) {
+                if let Some(by) = self.slots[slot].parent.filter(|&p| self.slots[p].imports.contains(&slot)) {
                     return self.sheet_changed(by);
                 }
                 roots.extend(self.sheet_of.iter().filter(|(_, &s)| s == slot).map(|(&n, _)| self.doc.root(n)));

@@ -25,7 +25,8 @@ pub(crate) fn reclaim(vm: &mut Vm) {
     // For finding what is not known here.
     static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let always = *ALWAYS.get_or_init(|| std::env::var_os("RUSTIUM_RECLAIM").is_some());
-    if left < core.js.reclaim_at.max(MANY) && !always || vm.is_running() || core.worker.is_some() {
+    let heavy = super::canvas::MADE.get() > 128 << 20;
+    if left < core.js.reclaim_at.max(MANY) && !always && !heavy || vm.is_running() || core.worker.is_some() {
         return;
     }
     let mut cores = frames::cores(vm);
@@ -36,6 +37,7 @@ pub(crate) fn reclaim(vm: &mut Vm) {
         // The parser may be at work on any of them.
         return;
     }
+    super::canvas::MADE.set(0);
     let mut kin = kin(&cores, core);
     let faded = core.js.faded.values().flatten();
     faded.for_each(|n| if let Some(g) = kin.group_of.get_mut(n.0 as usize) { *g = HELD });
@@ -183,7 +185,7 @@ impl Core {
                 Task::Focus(_) | Task::Reveal | Task::Code(_) => {}
             }
         }
-        self.motion.effects.values().filter_map(|e| e.target.as_ref()).for_each(|t| hold(t.0));
+        self.motion.each_target(hold);
         self.motion.events.iter().for_each(|e| hold(e.target.0));
         for o in self.observers.values() {
             for r in &o.records {
@@ -231,6 +233,10 @@ impl Core {
         for o in self.observers.values_mut() {
             o.targets.retain(|t| stays(&t.0));
         }
+        if let Some(s) = &mut self.stylist {
+            s.forget_nodes(gone);
+        }
+        self.slot_watch.forget_nodes(gone);
         self.motion.forget_nodes(gone);
         self.js.custom.forget_nodes(gone);
         self.js.scripts.not_async.retain(stays);

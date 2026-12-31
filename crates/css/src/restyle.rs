@@ -459,10 +459,20 @@ pub fn is_silent(name: &str) -> bool {
     name.starts_with("data-") || name.starts_with("aria-") || name.starts_with("on") || matches!(name, "role" | "title" | "tabindex" | "class" | "id")
 }
 
+/// An element or a pseudo-element of it whose style differs in ways that leave
+/// the layout alone.
+pub struct Swap {
+    pub node: NodeId,
+    pub of: Option<PseudoElement>,
+    pub old: Rc<ComputedStyle>,
+    pub new: Rc<ComputedStyle>,
+}
+
 impl StyleTree {
-    /// What another look at some elements has changed. Styles that came out
-    /// the same are replaced by those from before, which the boxes have.
-    pub fn compare(&mut self, before: &StyleTree, looked: &HashSet<NodeId>, doc: &Document) -> Change {
+    /// What another look at some elements has changed, or `None` if that may
+    /// matter to the layout. Styles that came out the same are replaced by
+    /// those from before, which the boxes have.
+    pub fn compare(&mut self, before: &StyleTree, looked: &HashSet<NodeId>, doc: &Document) -> Option<Vec<Swap>> {
         if self.overflow != before.overflow
             || self.body != before.body
             || !self.switched.is_empty()
@@ -470,47 +480,27 @@ impl StyleTree {
             || self.columned != before.columned
             || self.pseudo.keys().any(|k| k.1 == PseudoElement::FirstLine)
         {
-            return Change::Layout;
+            return None;
         }
-        let mut pairs = Vec::new();
+        let mut swaps = Vec::new();
         let mut same = true;
-        let mut one = |n: NodeId, old: Option<&Rc<ComputedStyle>>, new: Option<&mut Rc<ComputedStyle>>| match (old, new) {
+        let mut one = |n: NodeId, of: Option<PseudoElement>, old: Option<&Rc<ComputedStyle>>, new: Option<&mut Rc<ComputedStyle>>| match (old, new) {
             (None, None) => {}
             (Some(o), Some(new)) if **o == **new => *new = o.clone(),
             (Some(o), Some(new)) if o.paints_only(new) && doc.element(n).is_some_and(|e| e.ns == rustium_dom::Namespace::Html) => {
-                pairs.push((o.clone(), new.clone()));
+                if o.display != crate::style::Display::None {
+                    swaps.push(Swap { node: n, of, old: o.clone(), new: new.clone() });
+                }
             }
             _ => same = false,
         };
         for &n in looked {
-            one(n, before.get(n), if self.get(n).is_some() { self.styles[n.0 as usize].as_mut() } else { None });
+            one(n, None, before.get(n), if self.get(n).is_some() { self.styles[n.0 as usize].as_mut() } else { None });
             for p in PseudoElement::STYLED {
-                one(n, before.pseudo.get(&(n, p)), self.pseudo.get_mut(&(n, p)));
+                one(n, Some(p), before.pseudo.get(&(n, p)), self.pseudo.get_mut(&(n, p)));
             }
         }
-        if !same {
-            return Change::Layout;
-        }
-        let mut swaps = HashMap::default();
-        if !pairs.is_empty() {
-            // Boxes with a style that other elements have too cannot be told apart.
-            let mut users: HashMap<usize, i32> = HashMap::default();
-            for (o, _) in &pairs {
-                *users.entry(Rc::as_ptr(o) as usize).or_default() -= 1;
-            }
-            for s in before.elements().map(|e| e.1).chain(before.pseudo.values()) {
-                if let Some(n) = users.get_mut(&(Rc::as_ptr(s) as usize)) {
-                    *n += 1;
-                }
-            }
-            for (o, new) in pairs {
-                let at = Rc::as_ptr(&o);
-                if users.get(&(at as usize)) != Some(&0) || swaps.insert(at, new.clone()).is_some_and(|s: Rc<ComputedStyle>| *s != *new) {
-                    return Change::Layout;
-                }
-            }
-        }
-        Change::Paint(swaps)
+        same.then_some(swaps)
     }
 }
 

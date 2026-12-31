@@ -400,6 +400,14 @@ fn call_exported(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         _ => None,
     };
     let Some(ty) = ty else { return Ok(Value::Undefined) };
+    if ty.is_plain() {
+        let mut l = [0; PLAIN];
+        for (i, &p) in ty.params.iter().enumerate() {
+            l[i] = vm.from_script(p, arg(args, i))?;
+        }
+        let v = vm.wasm_quick(f, &l[..ty.params.len()])?;
+        return ty.results.first().map_or(Ok(Value::Undefined), |&t| vm.to_script(t, v));
+    }
     let mark = vm.mark();
     let l = arguments(vm, &ty, args)?;
     let out = vm.wasm_call(f, &l, ty.results.len())?;

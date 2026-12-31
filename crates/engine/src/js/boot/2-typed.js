@@ -725,7 +725,7 @@ const nameRank = (n) => n.startsWith('--') ? 2 : n.startsWith('-') ? 1 : 0;
 pairs(StylePropertyMapReadOnly, 'StylePropertyMap', (o) => {
   const s = typed_sourceOf(o);
   return s.names().sort((a, b) => nameRank(a) - nameRank(b) || (a < b ? -1 : a > b ? 1 : 0)).map((n) => [n, s.items?.(n) ?? styleValuesOf(n, s.text(n))]);
-});
+}, true);
 /** The computed value of a property with a type. */
 function customItems(e, name) {
   if (WHOLE_PROPERTIES.test(name)) return [opaqueValue(name, N.computedValue(e, name))];

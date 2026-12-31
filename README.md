@@ -33,7 +33,7 @@ No Chromium, no WebKit, no Gecko, no V8.
 
 ## About
 
-Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 257,000 lines so far.
+Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 263,000 lines so far.
 
 It is a young project. It opens and runs many real websites, and it is measured against the same public test suites as every other browser. It is not a finished browser.
 
@@ -145,11 +145,11 @@ flowchart LR
 
 | Crate | Lines | What it does |
 | --- | ---: | --- |
-| [`engine`](crates/engine) | 92,500 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
-| [`js`](crates/js) | 52,000 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
-| [`css`](crates/css) | 30,300 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
-| [`layout`](crates/layout) | 19,600 | Boxes, formatting contexts, line breaking, fonts |
-| [`paint`](crates/paint) | 13,900 | Rasterizer, compositing, canvas 2D, SVG |
+| [`engine`](crates/engine) | 93,500 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
+| [`js`](crates/js) | 55,200 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
+| [`css`](crates/css) | 30,500 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
+| [`layout`](crates/layout) | 21,000 | Boxes, formatting contexts, line breaking, fonts |
+| [`paint`](crates/paint) | 14,000 | Rasterizer, compositing, canvas 2D, SVG |
 | [`media`](crates/media) | 10,600 | Containers, codecs, cameras, microphones and other devices |
 | [`net`](crates/net) | 10,000 | HTTP/1.1 to HTTP/3, TLS, cookies, caches, WebSocket, WebTransport |
 | [`html`](crates/html) | 6,700 | Tokenizer, tree construction, XML |
@@ -157,7 +157,7 @@ flowchart LR
 | [`rtc`](crates/rtc) | 4,100 | WebRTC: ICE, DTLS, SCTP, RTP and congestion control |
 | [`browser`](crates/browser) | 3,500 | The window, tabs, headless mode |
 | [`audio`](crates/audio) | 2,300 | The nodes of Web Audio |
-| [`dom`](crates/dom) | 2,000 | The node tree |
+| [`dom`](crates/dom) | 2,300 | The node tree |
 | [`gpu`](crates/gpu) | 1,700 | WebGPU, on top of wgpu |
 | [`gate`](crates/gate) | 1,300 | Messages between the browser and its sandboxed page processes |
 | [`url`](crates/url) | 1,100 | The URL standard |

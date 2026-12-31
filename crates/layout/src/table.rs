@@ -749,11 +749,13 @@ impl Layouter<'_> {
                 VerticalAlign::Baseline => ascents[c.row] - f.first_baseline.unwrap_or(ascents[c.row]),
                 _ => 0.0,
             };
-            for k in &mut f.children {
-                k.y += shift;
+            if shift != 0.0 {
+                f.children.iter_mut().for_each(|k| k.y += shift);
+                f.pending.iter_mut().for_each(|p| p.y += shift);
             }
-            for p in &mut f.pending {
-                p.y += shift;
+            match &mut f.made {
+                Some(m) if !cut && turned.is_none() => m.cell = Some(shift),
+                m => *m = None,
             }
             f.first_baseline = f.first_baseline.map(|b| b + shift);
             f.last_baseline = f.last_baseline.map(|b| b + shift);

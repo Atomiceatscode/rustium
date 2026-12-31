@@ -5,6 +5,7 @@ use crate::parser::{parse_declarations, Declaration};
 use crate::values::{hex_color, named_color, Color};
 use rustium_dom::{Document, Element, NodeId};
 use std::fmt::Write;
+use std::rc::Rc;
 
 /// The properties that attributes of SVG stand for.
 pub const SVG_PROPERTIES: &[&str] = &[
@@ -22,8 +23,26 @@ pub const SVG_PROPERTIES: &[&str] = &[
 /// Those that need a unit in style sheets but not here.
 pub const SVG_LENGTHS: &[&str] = &["font-size", "letter-spacing", "word-spacing", "stroke-dashoffset", "baseline-shift"];
 
+/// The declarations of hints. Many elements have the same ones, and elements
+/// get new styles again and again.
+fn parsed(css: String) -> Rc<[Declaration]> {
+    type Known = std::collections::HashMap<String, Rc<[Declaration]>>;
+    thread_local!(static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default());
+    KNOWN.with_borrow_mut(|known| {
+        if let Some(d) = known.get(&css) {
+            return d.clone();
+        }
+        if known.len() > 500 {
+            known.clear();
+        }
+        let d: Rc<[Declaration]> = if css.is_empty() { Rc::default() } else { parse_declarations(&css).into() };
+        known.insert(css, d.clone());
+        d
+    })
+}
+
 /// SVG presentation attributes (SVG 2 §6.6).
-pub fn svg_presentation_attributes(e: &Element, outer: bool) -> Vec<Declaration> {
+pub fn svg_presentation_attributes(e: &Element, outer: bool) -> Rc<[Declaration]> {
     let geometry: &[&str] = match e.name.as_str() {
         "rect" => &["x", "y", "width", "height", "rx", "ry"],
         "circle" => &["cx", "cy", "r"],
@@ -71,7 +90,7 @@ pub fn svg_presentation_attributes(e: &Element, outer: bool) -> Vec<Declaration>
         // Elements without a CSS box turn around the corner of the viewport.
         css.insert_str(0, "transform-origin:0 0;");
     }
-    parse_declarations(&css)
+    parsed(css)
 }
 
 /// The value of a `transform` attribute as one of the property, which wants
@@ -106,7 +125,7 @@ fn transform(v: &str) -> Option<String> {
 }
 
 /// What attributes of MathML stand for (MathML Core §2.1.3).
-pub fn math_attributes(e: &Element) -> Vec<Declaration> {
+pub fn math_attributes(e: &Element) -> Rc<[Declaration]> {
     let mut css = String::new();
     let is = |v: &str, k: &str| v.eq_ignore_ascii_case(k);
     for (name, value) in e.all_seen() {
@@ -145,7 +164,7 @@ pub fn math_attributes(e: &Element) -> Vec<Declaration> {
             _ => Ok(()),
         };
     }
-    if css.is_empty() { Vec::new() } else { parse_declarations(&css) }
+    parsed(css)
 }
 /// Whether a length of MathML is a percentage; nothing for what is not valid.
 pub fn math_length(v: &str) -> Option<bool> {
@@ -158,9 +177,9 @@ pub fn math_length(v: &str) -> Option<bool> {
     }
 }
 
-pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Declaration> {
+pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Rc<[Declaration]> {
     if e.attrs.is_empty() && !matches!(e.name.as_str(), "td" | "th" | "body" | "tr" | "thead" | "tbody" | "tfoot" | "colgroup" | "img") {
-        return Vec::new();
+        return Rc::default();
     }
     let mut css = String::new();
     let name = e.name.as_str();
@@ -403,7 +422,7 @@ pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Decla
         }
         _ => {}
     }
-    parse_declarations(&css)
+    parsed(css)
 }
 
 /// The table that something of a table is in.

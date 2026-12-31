@@ -294,7 +294,7 @@ impl Layouter<'_> {
             None => self.rooms.remove(&id),
         };
         if old != room {
-            self.tree.get(id).intrinsic.set(None);
+            self.tree.get(id).unmeasure();
         }
     }
 
@@ -310,7 +310,7 @@ impl Layouter<'_> {
                 self.set_room(k, known.map(|h| (h - e.bp_v()).max(0.0)));
             }
         }
-        b.intrinsic.set(None);
+        b.unmeasure();
     }
 
     pub(crate) fn layout_turned(&mut self, id: BoxId, (inner, t): (BoxId, Turn), c: Constraint) -> Fragment {

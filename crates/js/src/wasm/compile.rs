@@ -23,6 +23,11 @@ pub struct Code {
     /// Slots of the whole frame.
     pub slots: u32,
     pub handlers: Vec<Handler>,
+    /// How often it has run, about.
+    pub heat: std::cell::Cell<u32>,
+    pub machine: std::cell::OnceCell<Option<Box<super::machine::Machine>>>,
+    /// Where its machine code starts, or 0.
+    pub entry: std::cell::Cell<usize>,
 }
 /// Where exceptions from a part of the code go.
 pub struct Handler {
@@ -267,6 +272,7 @@ impl<'a> Compiler<'a> {
             results: results as u32,
             slots: self.max as u32 + 2,
             handlers: std::mem::take(&mut self.handlers),
+            ..Code::default()
         })
     }
 

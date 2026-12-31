@@ -1116,8 +1116,17 @@ fn fill(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let from = vm.relative(arg(args, 1), n as f64, 0.0)? as usize;
     let to = vm.relative(arg(args, 2), n as f64, n as f64)? as usize;
     let (_, now) = validate(vm, this, "fill")?;
-    for i in from..to.min(now) {
-        vm.store(o, i, raw);
+    let to = to.min(now);
+    if from < to {
+        if let Some((size, buffer, offset)) = vm.view(o).map(|t| (t.ty.size(), t.buffer, t.offset)) {
+            if let Some(d) = vm.bytes_mut(buffer).and_then(|d| d.get_mut(offset + from * size..offset + to * size)) {
+                if raw[..size].iter().all(|b| *b == raw[0]) {
+                    d.fill(raw[0]);
+                } else {
+                    d.chunks_exact_mut(size).for_each(|c| c.copy_from_slice(&raw[..size]));
+                }
+            }
+        }
     }
     Ok(this)
 }

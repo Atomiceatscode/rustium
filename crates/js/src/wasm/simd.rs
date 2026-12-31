@@ -338,22 +338,22 @@ pub fn run(op: u32, a: u128, b: u128, c: u128) -> u128 {
         0x105 => {
             let c = <[f32; 4]>::of(c);
             let (a, b) = (<[f32; 4]>::of(a), <[f32; 4]>::of(b));
-            std::array::from_fn::<f32, 4, _>(|i| a[i].mul_add(b[i], c[i])).all()
+            std::array::from_fn::<f32, 4, _>(|i| a[i] * b[i] + c[i]).all()
         }
         0x106 => {
             let c = <[f32; 4]>::of(c);
             let (a, b) = (<[f32; 4]>::of(a), <[f32; 4]>::of(b));
-            std::array::from_fn::<f32, 4, _>(|i| (-a[i]).mul_add(b[i], c[i])).all()
+            std::array::from_fn::<f32, 4, _>(|i| c[i] - a[i] * b[i]).all()
         }
         0x107 => {
             let c = <[f64; 2]>::of(c);
             let (a, b) = (<[f64; 2]>::of(a), <[f64; 2]>::of(b));
-            std::array::from_fn::<f64, 2, _>(|i| a[i].mul_add(b[i], c[i])).all()
+            std::array::from_fn::<f64, 2, _>(|i| a[i] * b[i] + c[i]).all()
         }
         0x108 => {
             let c = <[f64; 2]>::of(c);
             let (a, b) = (<[f64; 2]>::of(a), <[f64; 2]>::of(b));
-            std::array::from_fn::<f64, 2, _>(|i| (-a[i]).mul_add(b[i], c[i])).all()
+            std::array::from_fn::<f64, 2, _>(|i| c[i] - a[i] * b[i]).all()
         }
         0x112 | 0x113 => {
             // Like x86 does it: the second operand has no sign.

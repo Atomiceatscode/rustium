@@ -16,6 +16,14 @@ pub(crate) struct SlotWatch {
     pub signals: Vec<NodeId>,
 }
 
+impl SlotWatch {
+    /// Drops what is known about nodes that are gone.
+    pub fn forget_nodes(&mut self, gone: &dyn Fn(NodeId) -> bool) {
+        self.names.retain(|n, _| !gone(*n));
+        self.given.retain(|n, _| !gone(*n));
+    }
+}
+
 impl Core {
     fn shadow_of(&self, host: NodeId) -> Option<(NodeId, bool)> {
         let root = self.doc.element(host)?.shadow?;

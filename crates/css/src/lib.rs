@@ -38,6 +38,7 @@ mod zoom;
 
 pub use fast::Vars;
 pub use cascade::{Animator, Change, FrameAt, KeyframeList, Noted, StyleTree, Stylist};
+pub use restyle::Swap;
 pub use instances::{href, Instance};
 pub use counter_style::CounterStyles;
 pub use media::Viewport;

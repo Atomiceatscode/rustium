@@ -12,7 +12,7 @@
 //! checks what the code after it relies on.
 
 #[cfg(target_arch = "x86_64")]
-mod asm;
+pub(crate) mod asm;
 mod calls;
 #[cfg(target_arch = "x86_64")]
 mod flow;
@@ -112,7 +112,7 @@ pub struct Compiled {
 
 /// How often something runs before it is compiled. For tests, the environment
 /// can give another number, or `off`.
-fn hot() -> u32 {
+pub(crate) fn hot() -> u32 {
     static HOT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *HOT.get_or_init(|| match std::env::var("RUSTIUM_JIT") {
         Ok(v) => v.parse().unwrap_or(u32::MAX),
@@ -293,4 +293,4 @@ fn compile(_: &mut Vm, _: &Code) -> Option<Box<Compiled>> {
     None
 }
 
-pub use memory::Pool;
+pub use memory::{Chunk, Pool};

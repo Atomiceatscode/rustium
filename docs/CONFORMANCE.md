@@ -18,17 +18,17 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | JavaScript: language | `test262 language/` | 24,760 | 24,858 | 99.6% |
 | JavaScript: built-ins | `test262 built-ins/` | 23,980 | 24,245 | 98.9% |
 | JavaScript: Intl | `test262 intl402/` | 3,309 | 3,436 | 96.3% |
-| DOM | `dom` | 65,265 | 65,787 | 99.2% |
-| HTML elements in the DOM | `html/dom` | 69,542 | 69,872 | 99.5% |
-| HTML semantics and forms | `html/semantics` | 19,621 | 20,312 | 96.5% |
+| DOM | `dom` | 65,291 | 65,786 | 99.2% |
+| HTML elements in the DOM | `html/dom` | 69,558 | 69,872 | 99.5% |
+| HTML semantics and forms | `html/semantics` | 19,654 | 20,322 | 96.7% |
 | HTML syntax | `html/syntax` | 8,780 | 8,871 | 98.9% |
-| HTML web application APIs | `html/webappapis` | 2,712 | 3,091 | 87.7% |
-| Navigation and windows | `html/browsers` | 2,817 | 3,125 | 90.1% |
-| Canvas 2D | `html/canvas` | 5,575 | 5,853 | 95.2% |
-| Web workers | `workers` | 1,142 | 1,227 | 93.0% |
+| HTML web application APIs | `html/webappapis` | 2,719 | 3,091 | 87.9% |
+| Navigation and windows | `html/browsers` | 2,829 | 3,143 | 90.0% |
+| Canvas 2D | `html/canvas` | 5,614 | 5,893 | 95.2% |
+| Web workers | `workers` | 1,144 | 1,227 | 93.2% |
 | Web messaging | `webmessaging` | 237 | 248 | 95.5% |
 | WebSocket | `websockets` | 1,217 | 1,473 | 82.6% |
-| Fetch | `fetch/api` | 2,597 | 2,647 | 98.1% |
+| Fetch | `fetch/api` | 2,596 | 2,647 | 98.0% |
 | XMLHttpRequest | `xhr` | 1,557 | 1,605 | 97.0% |
 | URL API | `url` | 10,784 | 10,793 | 99.9% |
 | Web Storage | `webstorage` | 1,281 | 1,311 | 97.7% |
@@ -39,14 +39,14 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS transitions | `css/css-transitions` | 3,124 | 3,335 | 93.6% |
 | CSS easing | `css/css-easing` | 145 | 167 | 86.8% |
 | SVG | `svg` | 15,597 | 15,967 | 97.6% |
-| Custom elements | `custom-elements` | 4,851 | 4,984 | 97.3% |
-| Shadow DOM | `shadow-dom` | 8,951 | 9,015 | 99.2% |
+| Custom elements | `custom-elements` | 4,841 | 4,984 | 97.1% |
+| Shadow DOM | `shadow-dom` | 8,954 | 9,015 | 99.3% |
 | UI events | `uievents` | 343 | 453 | 75.7% |
 | Pointer events | `pointerevents` | 1,175 | 1,609 | 73.0% |
 | MathML | `mathml` | 4,555 | 4,628 | 98.4% |
-| DOM parsing and XML | `domparsing` | 3,736 | 3,813 | 97.9% |
+| DOM parsing and XML | `domparsing` | 3,742 | 3,813 | 98.1% |
 | Web Cryptography | `WebCryptoAPI` | 35,507 | 35,507 | 100% |
-| Encoding | `encoding` | 1,139,953 | 1,140,007 | 99.9% |
+| Encoding | `encoding` | 1,139,968 | 1,140,007 | 99.9% |
 | Compression | `compression` | 338 | 338 | 100% |
 | CSS color | `css/css-color` | 12,598 | 12,802 | 98.4% |
 | CSS grid | `css/css-grid` | 14,221 | 15,461 | 91.9% |
@@ -62,7 +62,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS overflow | `css/css-overflow` | 1,133 | 1,204 | 94.1% |
 | CSS conditional rules | `css/css-conditional` | 3,172 | 3,317 | 95.6% |
 | CSS selectors | `css/selectors` | 6,136 | 6,221 | 98.6% |
-| CSSOM | `css/cssom` | 4,322 | 4,441 | 97.3% |
+| CSSOM | `css/cssom` | 4,325 | 4,441 | 97.3% |
 | CSSOM View | `css/cssom-view` | 2,411 | 2,676 | 90.0% |
 | CSS pseudo-elements | `css/css-pseudo` | 766 | 853 | 89.8% |
 | CSS custom properties | `css/css-variables` | 556 | 594 | 93.6% |
@@ -94,7 +94,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | Trusted types | `trusted-types` | 2,716 | 2,760 | 98.4% |
 | Import maps | `import-maps` | 364 | 396 | 91.9% |
 | Resource timing | `resource-timing` | 892 | 1,034 | 86.2% |
-| Intersection observer | `intersection-observer` | 402 | 459 | 87.5% |
+| Intersection observer | `intersection-observer` | 401 | 459 | 87.3% |
 | Resize observer | `resize-observer` | 128 | 135 | 94.8% |
 | CSS text | `css/css-text` | 5,273 | 5,784 | 91.1% |
 | CSS fonts | `css/css-fonts` | 8,600 | 8,712 | 98.7% |

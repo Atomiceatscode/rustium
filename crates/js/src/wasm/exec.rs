@@ -45,12 +45,15 @@ impl Stop {
 }
 type Run<T> = Result<T, Stop>;
 
-struct Frame {
-    pc: *const Ins,
-    fp: *mut u64,
-    code: *const Code,
+#[repr(C)]
+pub struct Frame {
+    pub pc: *const Ins,
+    pub fp: *mut u64,
+    pub code: *const Code,
     /// If another instance was called: the one to go back to.
-    inst: Option<Rc<Instance>>,
+    pub inst: Option<Rc<Instance>>,
+    /// Where machine code goes on, if that has called.
+    pub back: *const u8,
 }
 
 /// How deep functions may call each other.
@@ -118,6 +121,25 @@ impl Vm {
         }
     }
 
+    /// Calls a function whose arguments and result are numbers.
+    pub(super) fn wasm_quick(&mut self, f: ObjId, args: &[u64]) -> Res<u64> {
+        let Some(Entity::Func(Func { target: Target::Own(i, n), .. })) = self.entity(f) else {
+            return self.wasm_call(f, args, 1).map(|l| l[0]);
+        };
+        let (i, n) = (i.clone(), *n as usize);
+        self.check_stack()?;
+        let base = self.free_registers();
+        if self.wasm.top + args.len() + 8 > STACK {
+            return Err(self.stack_overflow());
+        }
+        // SAFETY: there is room, and all registers have a value.
+        unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), base, args.len()) };
+        let code: *const Code = i.module.code(&self.wasm.types, n);
+        self.run_wasm(i, code, base, false, None).map_err(Stop::value)?;
+        // SAFETY: as above.
+        Ok(unsafe { *base })
+    }
+
     /// The value of an expression, for a new instance.
     pub(super) fn wasm_init(&mut self, inst: &Rc<Instance>, init: &Init) -> Res<[u64; 2]> {
         match init {
@@ -160,9 +182,13 @@ impl Vm {
         }
         self.wasm.top = before.max(end);
         let mark = self.mark();
-        // SAFETY: the arguments are below `top`.
-        let args = unsafe { std::slice::from_raw_parts(at, n) }.to_vec();
-        let r = self.call_script(v, &ty, &args);
+        let r = if ty.is_plain() {
+            self.call_plain(v, &ty, at).map(|()| Vec::new())
+        } else {
+            // SAFETY: the arguments are below `top`.
+            let args = unsafe { std::slice::from_raw_parts(at, n) }.to_vec();
+            self.call_script(v, &ty, &args)
+        };
         self.wasm.top = before;
         self.release(mark);
         let r = r.map_err(|e| {
@@ -172,6 +198,22 @@ impl Vm {
         for (i, v) in r.into_iter().enumerate() {
             // SAFETY: the results have that much room.
             unsafe { *at.add(i) = v };
+        }
+        Ok(())
+    }
+    /// The same if arguments and result are numbers.
+    fn call_plain(&mut self, f: Value, ty: &FuncType, at: *mut u64) -> Res<()> {
+        self.check_stack()?;
+        let mut list = [Value::Undefined; PLAIN];
+        for (i, &p) in ty.params.iter().enumerate() {
+            // SAFETY: the arguments are there.
+            list[i] = self.to_script(p, unsafe { *at.add(i) })?;
+        }
+        let v = self.call(f, Value::Undefined, &list[..ty.params.len()])?;
+        if let Some(&t) = ty.results.first() {
+            let v = self.from_script(t, v)?;
+            // SAFETY: there is room for the result.
+            unsafe { *at = v };
         }
         Ok(())
     }
@@ -211,7 +253,11 @@ impl Vm {
     fn run_wasm(&mut self, inst: Rc<Instance>, code: *const Code, fp: *mut u64, waits: bool, paused: Option<(Paused, Res)>) -> Run<()> {
         let (top, active) = (self.wasm.top, self.wasm.active.len());
         self.wasm.active.push(inst.object.get());
-        let r = self.run_frames(inst, code, fp, waits, paused);
+        let mut frames = std::mem::take(&mut self.wasm.spare);
+        frames.reserve(32);
+        let r = self.run_frames(inst, code, fp, waits, paused, &mut frames);
+        frames.clear();
+        self.wasm.spare = frames;
         self.wasm.top = top;
         self.wasm.active.truncate(active);
         r
@@ -225,9 +271,10 @@ impl Vm {
         mut fp: *mut u64,
         waits: bool,
         paused: Option<(Paused, Res)>,
+        frames: &mut Vec<Frame>,
     ) -> Run<()> {
-        let mut frames: Vec<Frame> = Vec::new();
         let start: *mut u64 = self.wasm.stack.as_mut_ptr();
+        let hot = crate::jit::hot();
         // SAFETY: the end of the allocation.
         let limit = unsafe { start.add(STACK) } as usize - 64;
         let mut mem: *mut u8;
@@ -237,6 +284,8 @@ impl Vm {
         // has. Instructions, registers and constants were checked by the
         // compiler; frames are checked against `limit`.
         let mut pc: *const Ins;
+        // Whether machine code might go on from here.
+        let mut again = false;
 
         macro_rules! ptr {
             ($r:expr) => {
@@ -281,6 +330,24 @@ impl Vm {
                 self.wasm.top = unsafe { fp.offset_from(start) as usize + (*code).slots as usize }
             };
         }
+        // Counts how often the code runs, and compiles it in the end. Tells
+        // whether there is machine code.
+        macro_rules! warm {
+            () => {{
+                let c = unsafe { &*code };
+                if c.entry.get() != 0 {
+                    true
+                } else {
+                    c.heat.set(c.heat.get().saturating_add(1));
+                    if c.heat.get() >= hot && c.machine.get().is_none() {
+                        let made = machine::compile(&mut self.wasm.bridge, &inst.module, &self.wasm.types, c);
+                        c.machine.get_or_init(|| made).is_some()
+                    } else {
+                        false
+                    }
+                }
+            }};
+        }
         // Prepares the frame of a function.
         macro_rules! enter {
             () => {{
@@ -292,6 +359,7 @@ impl Vm {
                     for i in c.params..c.locals {
                         w!(i, 0);
                     }
+                    again = warm!();
                     true
                 }
             }};
@@ -316,8 +384,8 @@ impl Vm {
             Some((p, v)) => {
                 // SAFETY: the registers have been copied to `base`.
                 let place = |f: *mut u64| unsafe { base.add(f as usize) };
-                frames = p.frames;
-                for f in &mut frames {
+                *frames = p.frames;
+                for f in frames.iter_mut() {
                     f.fp = place(f.fp);
                     if let Some(i) = &f.inst {
                         self.wasm.active.push(i.object.get());
@@ -342,6 +410,7 @@ impl Vm {
                         None => return Ok(()),
                         Some(f) => {
                             (pc, fp, code) = (f.pc, f.fp, f.code);
+                            again = true;
                             if let Some(old) = f.inst {
                                 inst = old;
                                 self.wasm.active.pop();
@@ -354,6 +423,53 @@ impl Vm {
             let e = match event.take() {
                 Some(e) => e,
                 None => 'run: loop {
+                    if std::mem::take(&mut again) {
+                        let c = unsafe { &*code };
+                        let made = c.machine.get().and_then(|m| m.as_ref());
+                        let at = made.and_then(|m| m.land(unsafe { pc.offset_from(c.ins.as_ptr()) } as usize));
+                        if let Some(at) = at {
+                            let globals = {
+                                let (all, mut cells) = (inst.globals.borrow(), inst.cells.borrow_mut());
+                                // While it is made, an instance gets one after the other.
+                                let known = cells.len();
+                                cells.extend(all[known..].iter().map(|g| &raw const g.1.value[0]));
+                                cells.as_ptr()
+                            };
+                            let (table, entries) = inst.tables.borrow().first().map_or((std::ptr::null(), 0), |t| {
+                                let l = t.1.items.borrow();
+                                (l.as_ptr(), l.len())
+                            });
+                            let bottom = frames.as_mut_ptr();
+                            // SAFETY: the code only writes frames where there is room.
+                            let (top, end) = unsafe { (bottom.add(frames.len()), bottom.add(frames.capacity().min(DEEPEST))) };
+                            let mut cx = machine::Context {
+                                fp,
+                                mem,
+                                size,
+                                ticks,
+                                top,
+                                bottom,
+                                end,
+                                limit,
+                                globals,
+                                table,
+                                entries,
+                                code,
+                                inst: Rc::as_ptr(&inst),
+                                vm: self,
+                            };
+                            // SAFETY: the code belongs to these registers.
+                            let exit = unsafe { self.wasm.bridge.run(&mut cx, at) };
+                            (fp, code, ticks) = (cx.fp, cx.code, cx.ticks);
+                            // SAFETY: that many are there now. Those that it
+                            // has taken away had nothing to drop.
+                            unsafe { frames.set_len(cx.top.offset_from(bottom) as usize) };
+                            let c = unsafe { &*code };
+                            let made = c.machine.get().and_then(|m| m.as_ref()).expect("it has just run");
+                            pc = unsafe { c.ins.as_ptr().add(made.exit(exit)) };
+                            again = true;
+                        }
+                    }
                     let i = unsafe { &*pc };
                     pc = unsafe { pc.add(1) };
 
@@ -558,6 +674,7 @@ impl Vm {
                                     break 'run Event::Stop(Stop::Trap(Value::Empty));
                                 }
                             }
+                            again = warm!();
                         }
                         Op::Br => jump!(i.imm),
                         Op::BrIf => {
@@ -594,6 +711,7 @@ impl Vm {
                                 None => break 'run Event::Done,
                                 Some(f) => {
                                     (pc, fp, code) = (f.pc, f.fp, f.code);
+                            again = true;
                                     if let Some(old) = f.inst {
                                         inst = old;
                                         self.wasm.active.pop();
@@ -603,7 +721,7 @@ impl Vm {
                             }
                         }
                         Op::Call => {
-                            frames.push(Frame { pc, fp, code, inst: None });
+                            frames.push(Frame { pc, fp, code, inst: None, back: std::ptr::null() });
                             code = inst.module.code(&self.wasm.types, i.imm as usize);
                             fp = ptr!(i.a);
                             if !enter!() {
@@ -647,7 +765,7 @@ impl Vm {
                             }
                             if let (Target::Own(other, n), Op::CallTable) = (&func.target, i.op) {
                                 if Rc::ptr_eq(other, &inst) {
-                                    frames.push(Frame { pc, fp, code, inst: None });
+                                    frames.push(Frame { pc, fp, code, inst: None, back: std::ptr::null() });
                                     code = inst.module.code(&self.wasm.types, *n as usize);
                                     fp = ptr!(i.a);
                                     if !enter!() {
@@ -680,6 +798,11 @@ impl Vm {
                         },
 
                         Op::Const => w!(i.a, i.imm),
+                        Op::Const2 => {
+                            let last = unsafe { &*pc };
+                            pc = unsafe { pc.add(1) };
+                            put_wide!(last.a, i.imm as u128 | (last.imm as u128) << 64);
+                        }
                         Op::Mov => w!(i.a, r!(i.b)),
                         Op::Mov2 => put_wide!(i.a, wide!(i.b)),
                         Op::Select => {
@@ -1357,7 +1480,7 @@ impl Vm {
                             if !same {
                                 self.wasm.active.push(object);
                             }
-                            frames.push(Frame { pc, fp, code, inst: Some(old).filter(|_| !same) });
+                            frames.push(Frame { pc, fp, code, inst: Some(old).filter(|_| !same), back: std::ptr::null() });
                             fp = at;
                         }
                         code = next;
@@ -1398,8 +1521,8 @@ impl Vm {
                     let place = |f: *mut u64| unsafe { f.offset_from(base) } as usize as *mut u64;
                     frames.iter_mut().for_each(|f| f.fp = place(f.fp));
                     let registers = unsafe { std::slice::from_raw_parts(base, end.max(at + n)) }.to_vec();
-                    let top = Frame { pc, fp: place(fp), code, inst: Some(inst) };
-                    return Err(Stop::Pause(Box::new(Paused { registers, frames, top, at, ty, tail }), promise));
+                    let top = Frame { pc, fp: place(fp), code, inst: Some(inst), back: std::ptr::null() };
+                    return Err(Stop::Pause(Box::new(Paused { registers, frames: std::mem::take(frames), top, at, ty, tail }), promise));
                 }
                 Event::Stop(Stop::Throw(v)) if !v.is_empty() => {
                     self.keep(v);
@@ -1441,6 +1564,7 @@ impl Vm {
                             None => return Err(Stop::Throw(v)),
                             Some(f) => {
                                 (pc, fp, code) = (f.pc, f.fp, f.code);
+                            again = true;
                                 if let Some(old) = f.inst {
                                     inst = old;
                                     self.wasm.active.pop();

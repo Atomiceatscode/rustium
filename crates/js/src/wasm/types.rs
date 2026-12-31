@@ -93,6 +93,15 @@ pub struct FuncType {
     pub params: Vec<Val>,
     pub results: Vec<Val>,
 }
+/// How many parameters a plain function has at most.
+pub const PLAIN: usize = 8;
+impl FuncType {
+    /// Whether it only has to do with numbers, and gives no more than one.
+    pub fn is_plain(&self) -> bool {
+        let number = |v: &Val| matches!(v, Val::I32 | Val::I64 | Val::F32 | Val::F64);
+        self.params.len() <= PLAIN && self.results.len() <= 1 && self.params.iter().chain(&self.results).all(number)
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Comp {

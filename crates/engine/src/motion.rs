@@ -176,8 +176,31 @@ impl Motion {
         self.last
     }
 
+    /// Calls `f` with the elements whose animations scripts may still ask about.
+    pub(crate) fn each_target(&self, f: &mut dyn FnMut(NodeId)) {
+        let seen = |a: u32| self.anims.get(&a).is_none_or(|a| a.wrapped);
+        self.effects.values().filter(|e| e.owner.is_none_or(seen)).filter_map(|e| e.target.as_ref()).for_each(|t| f(t.0));
+    }
+    /// The object of an animation is gone. So is the animation, unless
+    /// something can still be seen of it. Returns its effect in that case.
+    pub(crate) fn lost(&mut self, id: u32) -> Option<u32> {
+        let a = self.anims.get_mut(&id)?;
+        a.wrapped = false;
+        if !matches!(a.kind, Kind::Script) || a.clock != Clock::Page {
+            return None;
+        }
+        let effect = a.effect;
+        if effect.is_some() && (self.state(id) == "running" || self.moment(id).progress.is_some()) {
+            return None;
+        }
+        self.forget(id);
+        effect
+    }
     /// Drops what is known about nodes that are gone.
     pub(crate) fn forget_nodes(&mut self, gone: &dyn Fn(NodeId) -> bool) {
+        let of = |e: &Effect| e.target.as_ref().is_some_and(|t| gone(t.0)).then_some(e.owner).flatten();
+        let lost: Vec<u32> = self.effects.values().filter_map(of).filter(|a| self.anims.get(a).is_some_and(|a| !a.wrapped)).collect();
+        lost.into_iter().for_each(|a| self.forget(a));
         self.by_target.retain(|t, _| !gone(t.0));
         self.css.retain(|t, _| !gone(t.0));
         self.transitions.retain(|t, _| !gone(t.0));
@@ -1696,7 +1719,7 @@ impl Core {
     /// `again` is for a second time with other sizes of containers.
     /// `swaps` gets the styles to put into the layout if that is all it needs.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn style_touched(&mut self, fonts: &dyn rustium_css::FontUnits, again: bool, swaps: Option<&mut Option<HashMap<*const ComputedStyle, Rc<ComputedStyle>>>>) -> bool {
+    pub(crate) fn style_touched(&mut self, fonts: &dyn rustium_css::FontUnits, again: bool, swaps: Option<&mut Option<Vec<rustium_css::Swap>>>) -> bool {
         let Some(stylist) = &self.stylist else { return false };
         let cx = rustium_css::MatchContext { log: Some(stylist.log.clone()), ..self.match_context() };
         let old = if again { std::mem::take(&mut self.styles_before) } else { self.styles.snapshot() };
@@ -1724,9 +1747,7 @@ impl Core {
             motion.vanish(t);
         }
         if let Some(swaps) = swaps {
-            if let rustium_css::Change::Paint(s) = self.styles.compare(&old, &looked, &self.doc) {
-                *swaps = Some(s);
-            }
+            *swaps = self.styles.compare(&old, &looked, &self.doc);
         }
         self.just_styled = Some(looked);
         self.motion = motion;
@@ -1766,20 +1787,18 @@ impl Core {
             rustium_css::Change::Paint(mut swaps) => {
                 if self.dirty == Dirty::Clean && !swaps.is_empty() {
                     let own: Vec<_> = swaps.keys().copied().collect();
-                    let whole = self.kept.follow(&mut swaps)
-                        && self.layout.as_ref().is_some_and(|l| {
-                            // Text has to be found along with its element.
-                            let mut found = HashSet::default();
-                            find_styles(l, &swaps, &mut found);
-                            is_whole(l, &swaps, None) && (swaps.len() == own.len() || own.iter().all(|o| found.contains(o)))
-                        });
-                    if !whole {
+                    let found = if self.kept.follow(&mut swaps) { self.layout.as_ref().map(|l| Found::new(l, &swaps)) } else { None };
+                    // Text has to be found along with its element.
+                    let whole = |f: &Found| !f.lacks && (swaps.len() == own.len() || own.iter().all(|o| f.styles.contains(o)));
+                    let Some(found) = found.filter(whole) else {
                         self.dirty = Dirty::Layout;
                         return true;
-                    }
+                    };
                     self.kept.swap(&swaps);
-                    let found = self.layout.as_mut().map_or(0, |l| swap_styles(l, &swaps));
-                    if found == 0 {
+                    if let Some(l) = &mut self.layout {
+                        found.swap(l, &swaps);
+                    }
+                    if found.styles.is_empty() {
                         self.dirty = Dirty::Layout;
                     }
                     self.rects.replace(None);
@@ -1792,31 +1811,146 @@ impl Core {
     }
 }
 
-/// Which of these styles the layout has.
-pub(crate) fn find_styles(f: &rustium_layout::Fragment, swaps: &HashMap<*const ComputedStyle, Rc<ComputedStyle>>, found: &mut HashSet<*const ComputedStyle>) {
-    let at = Rc::as_ptr(&f.style);
-    if swaps.contains_key(&at) {
-        found.insert(at);
-    }
-    f.children.iter().for_each(|c| find_styles(c, swaps, found));
+type Swaps = HashMap<*const ComputedStyle, Rc<ComputedStyle>>;
+
+/// Where some styles are in the layout.
+#[derive(Default)]
+pub(crate) struct Found {
+    pub styles: HashSet<*const ComputedStyle>,
+    /// Something with the look of an element whose text changes is not among
+    /// them.
+    pub lacks: bool,
+    /// The places of the fragments, as the numbers of the children to them.
+    ways: Vec<Vec<u32>>,
+    /// Those of texts that have lines from an element with one of the styles.
+    lined: Vec<Vec<u32>>,
 }
-/// Whether all that has the look of an element whose text changes is among the
-/// styles that are replaced. `under` is the element around, if it is one.
-pub(crate) fn is_whole(f: &rustium_layout::Fragment, swaps: &HashMap<*const ComputedStyle, Rc<ComputedStyle>>, under: Option<Option<NodeId>>) -> bool {
-    let under = match swaps.get(&Rc::as_ptr(&f.style)) {
-        Some(new) => (f.style.text != new.text).then_some(f.node),
-        None if under.is_some_and(|n| f.node.is_none() || f.node == n) => return false,
-        None => None,
-    };
-    f.children.iter().all(|c| is_whole(c, swaps, under))
-}
-pub(crate) fn swap_styles(f: &mut rustium_layout::Fragment, swaps: &HashMap<*const ComputedStyle, Rc<ComputedStyle>>) -> usize {
-    let mut n = 0;
-    if let Some(s) = swaps.get(&Rc::as_ptr(&f.style)) {
-        f.style = s.clone();
-        n = 1;
+/// The styles that the boxes of some elements get, and which they replace.
+type Changed<'a> = HashMap<(NodeId, Option<rustium_css::PseudoElement>), &'a [(Rc<ComputedStyle>, Rc<ComputedStyle>)]>;
+/// Has the fragments of some elements get other styles. Returns false if not
+/// all of them can be found.
+pub(crate) fn swap_in(page: &mut rustium_layout::Fragment, all: &Changed) -> bool {
+    struct Look<'a> {
+        all: &'a Changed<'a>,
+        bits: u128,
+        found: HashSet<(NodeId, Option<rustium_css::PseudoElement>)>,
+        lacks: bool,
+        out: Vec<(Vec<u32>, Rc<ComputedStyle>)>,
+        /// The styles with lines at the text, and the text with such lines.
+        lines: Swaps,
+        lined: Vec<Vec<u32>>,
     }
-    n + f.children.iter_mut().map(|c| swap_styles(c, swaps)).sum::<usize>()
+    impl<'a> Look<'a> {
+        fn visit(&mut self, f: &rustium_layout::Fragment, around: Option<&'a [(Rc<ComputedStyle>, Rc<ComputedStyle>)]>, lined: bool, way: &mut Vec<u32>) {
+            let mut lined = lined;
+            let key = match (f.of, f.node) {
+                (Some((n, p)), _) => Some((n, Some(p))),
+                (None, Some(n)) if !matches!(f.kind, rustium_layout::FragmentKind::Text(_)) => Some((n, None)),
+                _ => None,
+            };
+            let mine = match key {
+                Some(k) => self.all.get(&k).copied(),
+                None => around,
+            };
+            self.lacks |= f.split.is_some_and(|n| Some((n, None)) != key && self.all.contains_key(&(n, None)));
+            if let Some(pairs) = mine {
+                match pairs.iter().find(|p| Rc::ptr_eq(&p.0, &f.style)) {
+                    Some(p) => {
+                        self.found.extend(key);
+                        self.out.push((way.clone(), p.1.clone()));
+                        if p.0.text_decoration.any() && !matches!(f.kind, rustium_layout::FragmentKind::Text(_)) {
+                            lined = true;
+                            self.lines.insert(Rc::as_ptr(&p.0), p.1.clone());
+                        }
+                    }
+                    None => self.lacks |= pairs[0].0.text != pairs[0].1.text || pairs[0].0.text_decoration.any() && pairs[0].0.line_color() != pairs[0].1.line_color(),
+                }
+            }
+            if lined && has_lines(f, &self.lines) {
+                self.lined.push(way.clone());
+            }
+            if lined || mine.is_some() || f.children.may_have(self.bits) {
+                for (i, c) in f.children.iter().enumerate() {
+                    way.push(i as u32);
+                    self.visit(c, mine, lined, way);
+                    way.pop();
+                }
+            }
+        }
+    }
+    let bits = all.keys().fold(0, |m, k| m | rustium_layout::bit_of(k.0));
+    let mut l = Look { all, bits, found: HashSet::default(), lacks: false, out: Vec::new(), lines: Swaps::default(), lined: Vec::new() };
+    l.visit(page, None, false, &mut Vec::new());
+    if l.lacks || l.found.len() < all.len() {
+        return false;
+    }
+    for (way, s) in l.out {
+        way.iter().fold(&mut *page, |f, &i| &mut f.children[i as usize]).style = s;
+    }
+    recolor_lines(page, &l.lined, &l.lines);
+    true
+}
+
+/// Whether this is text with lines from one of these styles.
+fn has_lines(f: &rustium_layout::Fragment, swaps: &Swaps) -> bool {
+    matches!(&f.kind, rustium_layout::FragmentKind::Text(t) if t.decorations.iter().any(|d| swaps.contains_key(&d.source())))
+}
+fn recolor_lines(page: &mut rustium_layout::Fragment, ways: &[Vec<u32>], swaps: &Swaps) {
+    for way in ways {
+        let f = way.iter().fold(&mut *page, |f, &i| &mut f.children[i as usize]);
+        if let rustium_layout::FragmentKind::Text(t) = &mut f.kind {
+            for d in &mut t.decorations {
+                if let Some(s) = swaps.get(&d.source()) {
+                    d.follow(s);
+                }
+            }
+        }
+    }
+}
+
+impl Found {
+    pub fn new(page: &rustium_layout::Fragment, swaps: &Swaps) -> Found {
+        let bits = swaps.keys().fold(0, |m, &s| m | rustium_layout::bit_of_style(s));
+        let mut out = Found::default();
+        out.look(page, swaps, None, false, bits, &mut Vec::new());
+        out
+    }
+    /// `under` is the element around, if it is one whose text changes.
+    fn look(&mut self, f: &rustium_layout::Fragment, swaps: &Swaps, under: Option<Option<NodeId>>, lined: bool, bits: u128, way: &mut Vec<u32>) {
+        let at = Rc::as_ptr(&f.style);
+        let lined = lined || f.style.text_decoration.any() && swaps.contains_key(&at);
+        if lined && has_lines(f, swaps) {
+            self.lined.push(way.clone());
+        }
+        let under = match swaps.get(&at) {
+            Some(new) => {
+                self.styles.insert(at);
+                self.ways.push(way.clone());
+                (f.style.text != new.text).then_some(f.node)
+            }
+            None => {
+                self.lacks |= under.is_some_and(|n| f.node.is_none() || f.node == n);
+                None
+            }
+        };
+        if lined || under.is_some() || f.children.may_have(bits) {
+            for (i, c) in f.children.iter().enumerate() {
+                way.push(i as u32);
+                self.look(c, swaps, under, lined, bits, way);
+                way.pop();
+            }
+        }
+    }
+    /// Has the fragments get their new styles.
+    pub fn swap(&self, page: &mut rustium_layout::Fragment, swaps: &Swaps) {
+        for way in &self.ways {
+            let f = way.iter().fold(&mut *page, |f, &i| &mut f.children[i as usize]);
+            if let Some(s) = swaps.get(&Rc::as_ptr(&f.style)) {
+                f.style = s.clone();
+            }
+        }
+        recolor_lines(page, &self.lined, swaps);
+    }
 }
 
 /// Works out where keyframes without an offset are.

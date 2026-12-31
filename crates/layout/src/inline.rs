@@ -34,6 +34,9 @@ pub(crate) struct Segment {
     tab: bool,
     /// Its spaces can be seen at the end of a line, too.
     visible: bool,
+    /// A line may end after this if there is no other place for that, which
+    /// may matter to the narrowest width, too.
+    loose: Option<OverflowWrap>,
 }
 
 #[derive(Clone, Debug)]
@@ -352,6 +355,10 @@ impl Layouter<'_> {
         }
         let tree = self.tree;
         let b = tree.get(id);
+        if let Some(s) = b.pieces.borrow().as_ref() {
+            self.segments.insert(id, s.clone());
+            return s.clone();
+        }
         let mut f = Flattener {
             text: String::new(),
             origin: Vec::new(),
@@ -416,7 +423,7 @@ impl Layouter<'_> {
         // The last piece of text and its final character, while the next one
         // can still be kerned against it.
         let mut previous: Option<(usize, BoxId, char)> = None;
-        let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false, hyphen: 0.0, hyphen_at: 0, level: 0, base: 0, tab: false, visible: false };
+        let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false, hyphen: 0.0, hyphen_at: 0, level: 0, base: 0, tab: false, visible: false, loose: None };
         // The inline boxes around the current item.
         let mut around = vec![id];
         // Where the edges of boxes keep letters apart.
@@ -496,6 +503,7 @@ impl Layouter<'_> {
                     let s = &tree.get(c).style;
                     let wrap = wraps(s);
                     // The boundary to the next item belongs to the box around both.
+                    let mut loose = None;
                     let end_wraps = match next_content(&f.items, index, &around) {
                         Some((shared, next)) => {
                             let spaced = !wrap && f.text[start..end].ends_with(' ');
@@ -508,6 +516,9 @@ impl Layouter<'_> {
                                 }
                                 _ => true,
                             };
+                            let around = self.style(shared);
+                            let words = matches!(next, Flat::Text(_, at, _) if !f.text[*at..].starts_with(' ')) && !f.text[start..end].ends_with(' ');
+                            loose = Some(around.text.wrapping()).filter(|w| *w != OverflowWrap::Normal && words && wraps(around));
                             wraps(self.style(shared)) && open && !spaced
                         }
                         None => false,
@@ -591,6 +602,7 @@ impl Layouter<'_> {
                             base,
                             tab,
                             visible,
+                            loose: loose.filter(|_| at == end && !breakable),
                             kind: Kind::Text(c, Rc::new(shaped)),
                         });
                     }
@@ -598,6 +610,10 @@ impl Layouter<'_> {
             }
         }
         let out = Rc::new(out);
+        // A page that has been laid out twice will be again.
+        if self.last.is_some() && !out.iter().any(|s| matches!(s.kind, Kind::Ruby(_) | Kind::RubyEnd(..) | Kind::Marker(..))) {
+            *b.pieces.borrow_mut() = Some(out.clone());
+        }
         self.segments.insert(id, out.clone());
         out
     }
@@ -786,7 +802,7 @@ impl Layouter<'_> {
             min = min.max(run + s.hyphen);
             max = max.max(line + floats);
             hanging += s.space;
-            if s.breakable {
+            if s.breakable || s.loose == Some(OverflowWrap::Anywhere) {
                 (run, run_hangs) = (wrapped, false);
             } else if s.space != 0.0 {
                 run_hangs = true;
@@ -990,6 +1006,9 @@ impl Layouter<'_> {
                                         break i + 1;
                                     }
                                 }
+                            }
+                            if let Some(k) = segs[pos..i].iter().rposition(|s| s.loose.is_some()).filter(|_| wraps_here) {
+                                break pos + k + 1;
                             }
                         }
                         if flow.floats.next_edge(flow.y + y).is_some() {
@@ -2628,7 +2647,7 @@ fn split(segs: &mut Rc<Vec<Segment>>, i: usize, n: usize) {
         let at = t.glyphs.get(n).map_or(t.width, |g| g.x);
         let head = ShapedText { glyphs: t.glyphs[n..].iter().map(|g| Glyph { x: g.x - at, ..*g }).collect(), width: t.width - at };
         let tail = ShapedText { glyphs: t.glyphs[..n].to_vec(), width: at };
-        segs[i] = Segment { width: head.width, space: 0.0, spaces: 0, breakable: true, hyphen: 0.0, kind: Kind::Text(*id, Rc::new(head)), ..s };
+        segs[i] = Segment { width: head.width, space: 0.0, spaces: 0, breakable: true, loose: None, hyphen: 0.0, kind: Kind::Text(*id, Rc::new(head)), ..s };
         segs.insert(i + 1, Segment { width: at, kind: Kind::Text(*id, Rc::new(tail)), ..s });
         return;
     }
@@ -2638,7 +2657,7 @@ fn split(segs: &mut Rc<Vec<Segment>>, i: usize, n: usize) {
         glyphs: t.glyphs[n..].iter().map(|g| Glyph { x: g.x - at, ..*g }).collect(),
         width: t.width - at,
     };
-    segs[i] = Segment { width: at, space: 0.0, spaces: 0, breakable: true, hyphen: 0.0, kind: Kind::Text(*id, Rc::new(head)), ..s };
+    segs[i] = Segment { width: at, space: 0.0, spaces: 0, breakable: true, loose: None, hyphen: 0.0, kind: Kind::Text(*id, Rc::new(head)), ..s };
     segs.insert(i + 1, Segment { width: tail.width, kind: Kind::Text(*id, Rc::new(tail)), ..s });
 }
 

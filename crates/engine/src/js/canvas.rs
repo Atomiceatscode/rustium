@@ -134,8 +134,18 @@ fn blank(size: (u32, u32), opaque: bool) -> Context2d {
     Context2d::new(w, h, default_text(), opaque)
 }
 
+thread_local! {
+    /// How many bytes of pixels were made since somebody has looked for lost
+    /// canvases.
+    pub(super) static MADE: Cell<u64> = const { Cell::new(0) };
+}
+fn made(size: (u32, u32)) {
+    MADE.set(MADE.get() + size.0 as u64 * size.1 as u64 * 4);
+}
+
 impl Surface {
     pub fn resize(&self, size: (u32, u32)) {
+        made(size);
         if let Some(g) = &self.gl {
             let same = self.size.replace(size) == size;
             if !g.resize(size, same) {
@@ -1179,6 +1189,7 @@ pub(crate) fn straight(p: &[u8; 4]) -> [u8; 4] {
 
 /// The object for a surface of an element or without one.
 pub(super) fn new_surface(vm: &mut Vm, n: Option<NodeId>, size: (u32, u32), opaque: bool, gl: Option<Rc<dyn Draws>>, space: Space) -> Value {
+    made(size);
     let s = Rc::new(Surface {
         context: RefCell::new(blank(if gl.is_some() { (1, 1) } else { size }, opaque).with_space(space)),
         node: n,

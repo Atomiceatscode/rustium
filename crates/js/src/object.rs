@@ -2,6 +2,7 @@
 
 use crate::atoms as a;
 use crate::heap::*;
+use crate::string::FastMap;
 use crate::vm::{Res, Vm, P};
 use std::collections::BTreeMap;
 
@@ -214,6 +215,67 @@ impl Vm {
             e => *e = Elems::Dense(l.to_vec()),
         }
         Value::Obj(o)
+    }
+
+    /// A deep copy of a value that is made of nothing but simple values,
+    /// ordinary objects of this realm and arrays, as `structuredClone` makes it.
+    pub fn copy_plain(&mut self, v: Value) -> Option<Value> {
+        self.copy_plain_part(v, &mut FastMap::default(), 0)
+    }
+    fn copy_plain_part(&mut self, v: Value, seen: &mut FastMap<ObjId, ObjId>, depth: usize) -> Option<Value> {
+        let o = match v {
+            Value::Obj(o) => o,
+            Value::Sym(_) => return None,
+            v => return Some(v),
+        };
+        if let Some(&c) = seen.get(&o) {
+            return Some(Value::Obj(c));
+        }
+        let shape = self.heap[o].shape;
+        let is_array = match self.heap[o].kind {
+            Kind::Ordinary => false,
+            Kind::Array { .. } if shape == self.array_shape => true,
+            _ => return None,
+        };
+        let shapes = &self.heap.shapes;
+        let wrong = |k: PropKey, a: Attrs| !matches!(k, PropKey::Str(_)) || a != W | E | C;
+        let same = |a: ShapeId, b: ShapeId| shapes.get(a).proto == shapes.get(b).proto;
+        if depth > 200 || !is_array && (shapes.get(shape).unique || !same(shape, self.object_shape) || shapes.any(shape, wrong)) {
+            return None;
+        }
+        let (n, m) = (self.heap[o].slots.len(), match &self.heap[o].elems {
+            Elems::Dense(l) | Elems::Frozen(l) => l.len(),
+            Elems::Sparse(_) => return None,
+        });
+        let copy = match self.heap[o].kind {
+            Kind::Array { len, .. } => {
+                let c = self.array_for(m);
+                self.heap[c].kind = Kind::Array { len, fixed: false };
+                c
+            }
+            _ => self.heap.new_obj(shape, Kind::Ordinary),
+        };
+        seen.insert(o, copy);
+        self.heap.allocated += (n + m) * 16;
+        let mut l = Vec::with_capacity(m);
+        for i in 0..m {
+            let (Elems::Dense(e) | Elems::Frozen(e)) = &self.heap[o].elems else { return None };
+            let v = e[i];
+            l.push(self.copy_plain_part(v, seen, depth + 1)?);
+        }
+        if m > 0 {
+            self.heap[copy].elems = Elems::Dense(l);
+        }
+        // Arrays may have their length in a slot, which `new_obj` sees to.
+        if !is_array {
+            let mut l = Vec::with_capacity(n);
+            for i in 0..n {
+                let v = self.heap[o].slots[i];
+                l.push(self.copy_plain_part(v, seen, depth + 1)?);
+            }
+            self.heap[copy].slots = l;
+        }
+        Some(Value::Obj(copy))
     }
 
     /// An empty array with room for some elements.
