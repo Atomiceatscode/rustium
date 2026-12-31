@@ -206,7 +206,10 @@ impl Core {
             before = self.doc.next_sibling(node);
         }
         let from = self.js.custom.is_used().then(|| self.document_of(node)).flatten();
-        if fragment {
+        if matches!(self.doc.node(node).data, NodeData::Shadow(_)) && self.doc.is_connected(node) {
+            // They leave the page before they come back.
+            nodes.iter().for_each(|&n| self.remove(n));
+        } else if fragment {
             for &n in nodes.iter().rev() {
                 self.doc.detach(n);
             }

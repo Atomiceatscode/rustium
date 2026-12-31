@@ -18,9 +18,9 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | JavaScript: language | `test262 language/` | 24,760 | 24,858 | 99.6% |
 | JavaScript: built-ins | `test262 built-ins/` | 23,980 | 24,245 | 98.9% |
 | JavaScript: Intl | `test262 intl402/` | 3,309 | 3,436 | 96.3% |
-| DOM | `dom` | 65,291 | 65,786 | 99.2% |
-| HTML elements in the DOM | `html/dom` | 69,558 | 69,872 | 99.5% |
-| HTML semantics and forms | `html/semantics` | 19,654 | 20,322 | 96.7% |
+| DOM | `dom` | 65,293 | 65,787 | 99.2% |
+| HTML elements in the DOM | `html/dom` | 69,559 | 69,872 | 99.5% |
+| HTML semantics and forms | `html/semantics` | 19,653 | 20,322 | 96.7% |
 | HTML syntax | `html/syntax` | 8,780 | 8,871 | 98.9% |
 | HTML web application APIs | `html/webappapis` | 2,719 | 3,091 | 87.9% |
 | Navigation and windows | `html/browsers` | 2,829 | 3,143 | 90.0% |
@@ -39,8 +39,8 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS transitions | `css/css-transitions` | 3,124 | 3,335 | 93.6% |
 | CSS easing | `css/css-easing` | 145 | 167 | 86.8% |
 | SVG | `svg` | 15,597 | 15,967 | 97.6% |
-| Custom elements | `custom-elements` | 4,841 | 4,984 | 97.1% |
-| Shadow DOM | `shadow-dom` | 8,954 | 9,015 | 99.3% |
+| Custom elements | `custom-elements` | 4,864 | 4,984 | 97.5% |
+| Shadow DOM | `shadow-dom` | 8,953 | 9,015 | 99.3% |
 | UI events | `uievents` | 343 | 453 | 75.7% |
 | Pointer events | `pointerevents` | 1,175 | 1,609 | 73.0% |
 | MathML | `mathml` | 4,555 | 4,628 | 98.4% |

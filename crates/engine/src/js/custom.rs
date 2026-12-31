@@ -175,7 +175,7 @@ impl Registry {
 impl Core {
     /// The document of a node, unless nobody has said.
     pub(crate) fn document_of(&self, n: NodeId) -> Option<NodeId> {
-        let known = !matches!(self.doc.node(n).data, NodeData::Fragment) || self.owners.contains_key(&n);
+        let known = !matches!(self.doc.node(n).data, NodeData::Fragment) || self.owners.contains_key(&n) || self.doc.inert.contains(&n);
         known.then(|| node::doc_of(self, n))
     }
     /// The registry of an element, shadow root or document.

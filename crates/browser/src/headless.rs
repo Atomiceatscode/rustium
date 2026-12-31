@@ -191,6 +191,8 @@ fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Opti
     let mut heard = Instant::now();
     let mut told = false;
     let mut input = Script::default();
+    // Some pages only show themselves after a while.
+    let idle = if o.screenshot.is_some() && !o.reftest { 4000.0 } else { 1000.0 };
     loop {
         page.tick();
         page.update_shown();
@@ -229,7 +231,7 @@ fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Opti
         // Workers and servers get a moment to answer.
         let quiet = heard + Duration::from_millis(400);
         let listening = page.is_listening() && now < quiet;
-        let settled = !listening && page.is_settled(1000.0) && (o.until_console.is_none() || page.next_wake().is_none() && !page.is_listening());
+        let settled = !listening && page.is_settled(idle) && (o.until_console.is_none() || page.next_wake().is_none() && !page.is_listening());
         let root = page.doc.document_element().filter(|_| o.reftest);
         let class = root.and_then(|r| page.doc.attr(r, "class")).unwrap_or_default();
         let held = class.split_ascii_whitespace().any(|c| c == "reftest-wait");

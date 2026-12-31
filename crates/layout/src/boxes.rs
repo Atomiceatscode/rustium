@@ -143,6 +143,8 @@ pub struct BoxNode {
     /// Neither counters nor quotes connect what is in the element with
     /// anything around it.
     pub(crate) tight: bool,
+    /// The number of a usual list item, if only that decides on its marker.
+    pub(crate) nth: Option<i32>,
     /// The same but for its own place in a list.
     pub(crate) item: bool,
 }
@@ -418,6 +420,7 @@ pub(crate) fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>
         said: 0,
         settled: false,
         tight: false,
+        nth: None,
         item: false,
     }
 }
@@ -647,6 +650,17 @@ impl Builder<'_> {
         if b.tight {
             return true;
         }
+        if let (Some(nth), Some(m)) = (b.nth, &b.marker) {
+            let now = self.styles.pseudo(n, PseudoElement::Marker).unwrap_or(&b.style);
+            let last = self.counters.get_mut("list-item").and_then(|c| c.last_mut());
+            if let Some(c) = last.filter(|c| c.depth >= self.kept && c.value.checked_add(1) == Some(nth)) {
+                if Rc::ptr_eq(now, &m.style) && usual_item(self.doc, n) {
+                    c.value = nth;
+                    self.low = self.low.min(c.depth);
+                    return true;
+                }
+            }
+        }
         let (style, old) = (b.style.clone(), b.marker.clone());
         if style.text.list_style_inside || ["ol", "ul", "menu", "dir"].iter().any(|t| self.doc.is_html(n, t)) {
             return false;
@@ -679,6 +693,12 @@ impl Builder<'_> {
             let b = self.tree.get_mut(one);
             b.item = self.low > depth && b.node == Some(n);
             b.tight = b.item && self.listed > depth;
+            let s = &b.style;
+            let plain = s.counter_reset.is_empty() && s.counter_increment.is_empty() && s.counter_set.is_empty();
+            let shown = b.marker.as_ref().is_some_and(|m| m.style.content.is_none());
+            if b.item && !b.tight && plain && shown && !s.text.list_style_inside && usual_item(self.doc, n) {
+                b.nth = self.counters.get("list-item").and_then(|c| c.last()).map(|c| c.value);
+            }
         }
         self.low = self.low.min(before).min(self.listed);
         self.listed = listed;
@@ -1938,4 +1958,9 @@ pub fn is_collapsible(c: char) -> bool {
 
 pub fn preserves_space(s: &ComputedStyle) -> bool {
     s.text.white_space.keeps_spaces()
+}
+
+/// Whether an element is an item that has the number after the one before.
+fn usual_item(doc: &Document, n: NodeId) -> bool {
+    doc.is_html(n, "li") && doc.attr(n, "value").is_none() && doc.parent(n).is_some_and(|p| doc.attr(p, "reversed").is_none())
 }
