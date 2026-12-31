@@ -98,7 +98,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | Resize observer | `resize-observer` | 128 | 135 | 94.8% |
 | CSS text | `css/css-text` | 5,273 | 5,784 | 91.1% |
 | CSS fonts | `css/css-fonts` | 8,600 | 8,712 | 98.7% |
-| CSS multi-column layout | `css/css-multicol` | 1,592 | 1,621 | 98.2% |
+| CSS multi-column layout | `css/css-multicol` | 1,595 | 1,621 | 98.3% |
 | CSS fragmentation | `css/css-break` | 690 | 720 | 95.8% |
 | CSS tables | `css/css-tables` | 636 | 674 | 94.3% |
 | CSS user interface | `css/css-ui` | 2,333 | 2,390 | 97.6% |

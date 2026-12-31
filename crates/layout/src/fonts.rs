@@ -809,6 +809,21 @@ impl FontContext {
         }
     }
 
+    /// How much of the font size is above the baseline and below it. This is
+    /// what annotations keep clear of.
+    pub fn em_box(&mut self, s: &TextStyle) -> (f32, f32) {
+        let m = self.metrics(s);
+        let Some(f) = self.primary_face(s) else { return (m.ascent, m.descent) };
+        let l = &self.faces[f.0 as usize];
+        let size = font_unit(s.font_size) * l.scale;
+        let typo = l.face.tables().os2.map(|o| (o.typographic_ascender() as f32, -o.typographic_descender() as f32));
+        let (a, d) = typo.filter(|t| t.0 + t.1 > 0.0).unwrap_or((l.face.ascender() as f32, -l.face.descender() as f32));
+        if a + d <= 0.0 {
+            return (m.ascent, m.descent);
+        }
+        (m.ascent.min((a / (a + d) * size).ceil()), m.descent.min((d / (a + d) * size).ceil()))
+    }
+
     /// How far below the baseline the font wants underlines, and how thick.
     pub fn underline(&mut self, s: &TextStyle) -> Option<(f32, f32)> {
         let f = self.primary_face(s)?;

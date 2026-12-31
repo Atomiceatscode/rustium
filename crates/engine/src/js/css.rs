@@ -300,7 +300,8 @@ fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
     };
     let basis = right - left;
     let edge = |a: usize, b: usize| s.border(a) + s.border(b) + f.padding[a] + f.padding[b];
-    let size = (!s.display.is_inline_box() || s.is_out_of_flow() || s.is_floating() || is_replaced(core, n)).then(|| {
+    let inline = s.display.is_inline_box() || s.display == Display::RubyText;
+    let size = (!inline || s.is_out_of_flow() || s.is_floating() || is_replaced(core, n)).then(|| {
         if s.border_box {
             (f.w, f.h)
         } else {

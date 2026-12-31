@@ -87,7 +87,7 @@
     {"area": "Resize observer", "passed": 128, "total": 135, "source": "resize-observer"},
     {"area": "CSS text", "passed": 5273, "total": 5784, "source": "css/css-text"},
     {"area": "CSS fonts", "passed": 8600, "total": 8712, "source": "css/css-fonts"},
-    {"area": "CSS multi-column layout", "passed": 1592, "total": 1621, "source": "css/css-multicol"},
+    {"area": "CSS multi-column layout", "passed": 1595, "total": 1621, "source": "css/css-multicol"},
     {"area": "CSS fragmentation", "passed": 690, "total": 720, "source": "css/css-break"},
     {"area": "CSS tables", "passed": 636, "total": 674, "source": "css/css-tables"},
     {"area": "CSS user interface", "passed": 2333, "total": 2390, "source": "css/css-ui"},

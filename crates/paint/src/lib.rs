@@ -1471,6 +1471,10 @@ impl<'a> Painter<'a> {
         }
         let mut layer = Canvas::group(&area);
         self.nested(&mut layer).paint_self(f, x, y, &inner, own_layers);
+        if let Some(n) = f.node.filter(|_| !self.astray.is_empty()) {
+            // They are not painted with the next piece again.
+            self.astray.remove(&n);
+        }
         if !behind.is_empty() || filters.iter().any(|f| matches!(f, Filter::Url(_))) {
             layer.settle_down();
         } else if !filters.is_empty() || masked {

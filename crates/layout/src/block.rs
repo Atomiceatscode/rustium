@@ -209,7 +209,9 @@ impl Layouter<'_> {
     pub(crate) fn block_root_contents(&mut self, id: BoxId, cw: f32, ch: Option<f32>) -> Contents {
         let mut floats = Floats::default();
         let mut flow = Flow { floats: &mut floats, x: 0.0, y: 0.0 };
+        (self.ahead, self.room) = ((0.0, 0.0), [0.0; 2]);
         let (mut c, bottom) = self.flow_contents(id, cw, ch, &mut flow, false);
+        self.behind = 0.0;
         c.height = (c.height + bottom.value()).max(floats.bottom()).max(0.0);
         c
     }
@@ -230,6 +232,12 @@ impl Layouter<'_> {
         let trim = [own[0] || given[0], own[1] || given[1]];
         if b.kind == BoxKind::InlineContainer {
             self.trim = Some((id, trim));
+            let ahead = std::mem::take(&mut self.ahead);
+            if self.rubies {
+                let e = self.edges(id, cw);
+                let more = if e.border[TOP] == 0.0 { ahead.0 + ahead.1 } else { 0.0 };
+                self.room = [(e.padding[TOP] + more).max(0.0), e.padding[BOTTOM]];
+            }
             return (self.inline_contents(id, cw, ch, flow), Margin::default());
         }
         // The boxes that have the first line and the last one.
@@ -241,6 +249,9 @@ impl Layouter<'_> {
             };
             lined = [b.children.iter().find(solid), b.children.iter().rev().find(solid)].map(|c| c.copied());
         }
+        // Margins at the start may be around this box.
+        let around = std::mem::take(&mut self.ahead);
+        let mut left = f32::NEG_INFINITY;
         let mut out = Contents::default();
         let mut y = 0.0;
         let mut pending = Margin::default();
@@ -324,8 +335,15 @@ impl Layouter<'_> {
                 cleared = false;
                 pending = Margin::of(self.edges(c, cw).margin[BOTTOM]);
                 at_top = false;
+                left = f32::NEG_INFINITY;
                 out.push(f, cw, ch);
                 continue;
+            }
+            if self.rubies {
+                self.ahead = match clearance {
+                    true => (0.0, 0.0),
+                    false => (left.max(0.0), cy - y + if at_top { around.1 } else { 0.0 }),
+                };
             }
             let r = self.layout_in_flow(c, cw, ch, flow, cy, b);
             if r.through && clearance {
@@ -343,11 +361,13 @@ impl Layouter<'_> {
                 pending = r.bottom;
                 at_top = false;
             }
+            left = if r.through { f32::NEG_INFINITY } else { self.behind };
             if !at_top {
                 flow.floats.adjoining = [None; 2];
             }
             out.push(r.fragment, cw, ch);
         }
+        self.behind = left;
         if cleared {
             out.height = (y + pending.value()).max(0.0);
             return (out, Margin::default());
@@ -469,15 +489,18 @@ impl Layouter<'_> {
         let c = Constraint::new(cw, ch, if self.beside(id, parent).is_some() { Width::Shrink(cw) } else { Width::Fill });
         let how = self.how_in_flow(id, &c, flow);
         if let Some(mut f) = how.as_ref().and_then(|h| self.again(h)) {
-            if let Some((bottom, through)) = f.made.as_ref().and_then(|m| m.flow) {
+            if let Some((bottom, through, behind)) = f.made.as_ref().and_then(|m| m.flow) {
+                self.behind = behind;
                 (f.x, f.y) = (self.block_x(id, cw, f.w, &e, parent), y);
                 return BlockResult { fragment: f, bottom, through };
             }
         }
+        let space = (std::mem::take(&mut self.ahead), std::mem::take(&mut self.room));
         let depth = self.push_decoration(&b.style);
         let w = self.used_width(id, &c, &e);
         let h = self.definite_height(id, &c, &e, w);
         let x = self.block_x(id, cw, w, &e, parent);
+        (self.ahead, self.room) = space;
         let spans = self.spans;
         self.spans &= !b.style.holds_fixed();
         if e.bp(TOP) != 0.0 {
@@ -493,6 +516,7 @@ impl Layouter<'_> {
             e.bp(TOP) == 0.0,
         );
         self.spans = spans;
+        let content = contents.height;
         let mut bottom = Margin::of(e.margin[BOTTOM]);
         let collapses_bottom = h.is_none() && e.bp(BOTTOM) == 0.0;
         let empty = contents.height == 0.0 && (b.kind != BoxKind::InlineContainer || self.inline_is_empty(id));
@@ -509,9 +533,10 @@ impl Layouter<'_> {
         if collapses_bottom && (f.h - natural).abs() > 0.01 {
             bottom = Margin::of(e.margin[BOTTOM]);
         }
+        self.behind = if e.border[BOTTOM] == 0.0 { self.behind + f.h - content - e.border[TOP] - e.padding[TOP] } else { 0.0 };
         let through = empty && f.h == 0.0 && e.bp_v() == 0.0;
         if let Some(h) = how.filter(|_| flow.floats.is_unused()) {
-            self.keep(h, &mut f, Some((bottom, through)));
+            self.keep(h, &mut f, Some((bottom, through, self.behind)));
         }
         BlockResult { fragment: f, bottom, through }
     }

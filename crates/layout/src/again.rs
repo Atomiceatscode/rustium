@@ -240,7 +240,8 @@ pub(crate) struct Made {
     pending: Vec<Pending>,
     /// The margin at its end, and whether margins collapse through it, for
     /// blocks that share the formatting context around them.
-    pub flow: Option<(crate::block::Margin, bool)>,
+    /// The last is the free space at its end.
+    pub flow: Option<(crate::block::Margin, bool, f32)>,
     /// How far the table around has moved what is in it down, for a cell,
     /// which has got another height as well.
     pub cell: Option<f32>,
@@ -629,7 +630,12 @@ impl Layouter<'_> {
         (open && self.is_alone(id)).then(|| {
             let mut key = c.key();
             key[5] |= 1 << 16;
-            (id, key, self.subgrid_key(id))
+            let mut more = self.subgrid_key(id);
+            if self.rubies && self.ahead != (0.0, 0.0) {
+                let bits = (self.ahead.0.to_bits() as u64) << 32 | self.ahead.1.to_bits() as u64;
+                more ^= bits.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+            (id, key, more)
         })
     }
     pub(crate) fn again(&self, how: &Trial) -> Option<Fragment> {
@@ -640,7 +646,7 @@ impl Layouter<'_> {
         }
         Some(f)
     }
-    pub(crate) fn keep(&self, how: Trial, f: &mut Fragment, flow: Option<(crate::block::Margin, bool)>) {
+    pub(crate) fn keep(&self, how: Trial, f: &mut Fragment, flow: Option<(crate::block::Margin, bool, f32)>) {
         f.made = Some(Box::new(Made {
             how,
             size: (f.w, f.h),

@@ -101,8 +101,9 @@ pub(crate) fn divisible(f: &Fragment) -> bool {
     let s = &f.style;
     matches!(f.kind, FragmentKind::Box)
         && !s.display.is_inline_level()
-        && !s.is_scroll_container()
+        && (!s.is_scroll_container() || matches!(s.display, Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup))
         && !s.containment().height
+        && !f.solid
         && (f.nested.is_some() || style_wants(s).is_none())
 }
 
@@ -153,20 +154,19 @@ pub(crate) fn least_lines(s: &ComputedStyle) -> (usize, usize) {
 ///
 /// Other columns come before those, whose heights are given, and there is
 /// only so much room.
-fn balance_parallel(kids: &[Fragment], bottom: f32, n: usize, before: &[f32], room: f32) -> f32 {
+fn balance_parallel(strip: &Strip, bottom: f32, n: usize, before: &[f32], room: f32) -> f32 {
     let mut heights = before.to_vec();
     heights.push(0.0);
     let mut measure = |h: f32| {
         *heights.last_mut().unwrap() = h;
-        let mut kids = kids.to_vec();
         let mut p = Pager::new(&heights);
-        let len = p.run(&mut kids, bottom).max(p.deep);
+        let len = p.run(&mut strip.kids.clone(), &mut strip.lines.clone(), &strip.style, bottom).max(p.deep);
         (p.columns(len).len(), p.over.get())
     };
     // What sticks out counts, too.
     let mut flat = Pager::new(&[1e7]);
     flat.flat = true;
-    let bottom = flat.run(&mut kids.to_vec(), bottom).max(flat.deep).min(1e6).max(bottom);
+    let bottom = flat.run(&mut strip.kids.clone(), &mut strip.lines.clone(), &strip.style, bottom).max(flat.deep).min(1e6).max(bottom);
     let lo = if before.is_empty() { bottom / n as f32 } else { 0.0 };
     let (mut lo, mut hi) = (lo, bottom.max(1.0).min(room));
     let n = (before.len() + n).max(measure(hi).0);
@@ -183,7 +183,7 @@ fn balance_parallel(kids: &[Fragment], bottom: f32, n: usize, before: &[f32], ro
     }
     // Sizes are multiples of this.
     let near = (hi * 64.0).floor() / 64.0;
-    if near > lo && good(near) { near } else { hi }
+    if near > lo && good(near) { near } else { ((hi * 64.0).ceil() / 64.0).min(room) }
 }
 
 #[derive(Default)]
@@ -458,6 +458,11 @@ impl Divider<'_> {
             if k != first {
                 p.first_baseline = None;
             }
+            if let Some(parts) = f.parts.as_ref().filter(|_| low < high) {
+                let up = y - start - p.y;
+                let cut = parts.iter().map(|a| [a[0], (a[1] + up).clamp(0.0, p.h), a[2], (a[3] + up).clamp(0.0, p.h)]);
+                p.parts = Some(cut.filter(|a| a[3] > a[1]).collect());
+            }
             out.push((k, p));
         }
         if low < high && !repeats && matters(&f.style) {
@@ -488,6 +493,46 @@ impl Divider<'_> {
 /// Whether it can be seen how a box goes on elsewhere.
 fn matters(s: &ComputedStyle) -> bool {
     s.background.has_image() || !s.box_shadow.is_empty() || s.raw("border-image-source").is_some()
+}
+
+/// Boxes that are positioned in an inline box are divided like those of the
+/// block around it, so they become its own.
+fn lift(kids: &mut Kids) {
+    fn inside(f: &mut Fragment, (x, y): (f32, f32), out: &mut Vec<Fragment>) {
+        for mut c in std::mem::take(&mut f.children) {
+            if c.style.is_out_of_flow() {
+                (c.x, c.y) = (c.x + x, c.y + y);
+                out.push(c);
+                continue;
+            }
+            if matches!(c.kind, FragmentKind::Inline { .. }) && plain(&c.style) {
+                let at = (x + c.x, y + c.y);
+                inside(&mut c, at, out);
+            }
+            f.children.push(c);
+        }
+    }
+    // Nothing is drawn together with the box.
+    fn plain(s: &ComputedStyle) -> bool {
+        s.opacity == 1.0 && !s.holds_fixed()
+    }
+    fn holds(f: &Fragment) -> bool {
+        matches!(f.kind, FragmentKind::Inline { .. }) && plain(&f.style) && f.children.iter().any(|c| c.style.is_out_of_flow() || holds(c))
+    }
+    if kids.iter().any(holds) {
+        let mut out = Vec::new();
+        for f in kids.iter_mut().filter(|f| holds(f)) {
+            let at = (f.x, f.y);
+            inside(f, at, &mut out);
+        }
+        kids.extend(out);
+    }
+    fn any(f: &Fragment) -> bool {
+        holds(f) || divisible(f) && f.children.iter().any(any)
+    }
+    for f in kids.iter_mut().filter(|f| divisible(f) && any(f)) {
+        lift(&mut f.children);
+    }
 }
 
 /// Finds the boxes that span all columns, and where they were in the strip.
@@ -553,6 +598,7 @@ impl Layouter<'_> {
             .collect();
         (self.in_columns, self.spans) = was;
         let mut pending = std::mem::take(&mut strip.pending);
+        lift(&mut strip.children);
         let whole = Strip {
             style: s.clone(),
             kids: strip.children.take(),
@@ -575,7 +621,18 @@ impl Layouter<'_> {
             done: false,
         };
         let kept = (self.in_columns && !wraps).then(|| Box::new(whole.clone()));
-        let mut out = whole.arrange(&mut pending, None);
+        // How boxes are aligned where they would have been is about the strip.
+        for p in &mut pending {
+            let s = self.style(p.id);
+            if let Some([x, z]) = p.spot.filter(|z| z[1].offset(1.0, false) != 0.0 && s.inset[TOP] == Size::Auto && s.inset[BOTTOM] == Size::Auto) {
+                let f = self.layout_absolute(Pending { y: 0.0, ..*p }, cw, ch.unwrap_or(0.0), b.style.text.rtl);
+                p.y += f.y - f.margin[TOP].max(0.0);
+                p.spot = Some([x, align::Spot::default()]);
+                let _ = z;
+            }
+        }
+        let orders: Vec<u32> = pending.iter().map(|p| self.tree.get(p.id).order).collect();
+        let mut out = whole.arrange(&mut pending, &orders, None);
         out.pending.extend(pending);
         out.nested = kept;
         out
@@ -642,10 +699,10 @@ impl Strip {
 
     /// Divides the content among columns, and those among the columns around, if
     /// there are any: what is at a place in their strip.
-    pub fn arrange(mut self, pending: &mut Vec<Pending>, mut outer: Option<(&mut Pager, f32)>) -> Contents {
+    pub fn arrange(mut self, pending: &mut Vec<Pending>, orders: &[u32], mut outer: Option<(&mut Pager, f32)>) -> Contents {
         let s = self.style.clone();
         let (n, width, gap, row_gap, (cw, ch)) = (self.n, self.width, self.gap, self.row_gap, self.basis);
-        let parallel = self.spans.is_empty() && self.lines.is_none();
+        let parallel = self.spans.is_empty();
         let mut bottom = self.bottom;
         let mut deep = if parallel { 0.0 } else { deepest(&self.kids, 0.0) };
         // Columns begin where lines do.
@@ -669,7 +726,7 @@ impl Strip {
                     .collect();
                 let mut len = to - from;
                 let balanced = |len: f32, before: &[f32], room: f32| {
-                    if parallel { balance_parallel(&self.kids, len, n, before, room) } else { balance(&own, len, n, before, room) }
+                    if parallel { balance_parallel(&self, len, n, before, room) } else { balance(&own, len, n, before, room) }
                 };
                 let room = self.limit.map(|l| (l - y).max(1.0));
                 let most = self.tall.into_iter().chain(room).min_by(f32::total_cmp);
@@ -704,7 +761,7 @@ impl Strip {
                     }
                     let k = if parallel {
                         let mut p = Pager::new(&heights);
-                        let end = p.run(&mut self.kids.clone(), len);
+                        let end = p.run(&mut self.kids.clone(), &mut self.lines.clone(), &s, len);
                         let end = if fill { end } else { end.max(p.deep) };
                         p.columns(end).len()
                     } else {
@@ -728,9 +785,12 @@ impl Strip {
                 }
                 let list = if parallel {
                     let mut pager = Pager::new(&heights);
-                    let now = pager.run(&mut self.kids, len);
-                    for p in pending.iter_mut() {
-                        p.y += pager.moved(p.y);
+                    let now = pager.run(&mut self.kids, &mut self.lines, &s, len);
+                    for (p, &order) in pending.iter_mut().zip(orders) {
+                        p.y += pager.moved(p.y, order);
+                    }
+                    if let Some(b) = &mut self.baselines.1 {
+                        *b += pager.moved(*b, u32::MAX);
                     }
                     // Positioned boxes count when columns are balanced.
                     let now = if fill { now } else { now.max(pager.deep) };
@@ -790,6 +850,10 @@ impl Strip {
                         let (i, y, height) = place(at, height);
                         columns.push(Column { start, end: start, x: across(i), y, height });
                         at += 1;
+                    }
+                    if let (Some((p, base)), Some(c)) = (&mut outer, columns.last().filter(|c| deep > c.start)) {
+                        // Those around need as many.
+                        p.deep = p.deep.max(*base + c.y + (deep - c.start).min(c.height));
                     }
                 }
                 if rows.is_empty() {

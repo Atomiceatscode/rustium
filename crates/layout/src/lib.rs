@@ -105,6 +105,8 @@ pub struct Fragment {
     /// Where its box comes in the document. Boxes on the same layer are
     /// painted in this order.
     pub order: u32,
+    /// A control, which is never divided.
+    solid: bool,
     /// How far a sticky box has been moved from its place.
     pub stuck: (f32, f32),
     /// The only parts that show the background, for rows and columns: the
@@ -444,6 +446,16 @@ struct Layouter<'a> {
     forced: Option<f32>,
     /// Whether somebody has looked at these.
     asked: bool,
+    /// There are annotations, which can be in the space between boxes.
+    rubies: bool,
+    /// The free space right before the box that comes next: what the box
+    /// before it has left, and the margins between them.
+    ahead: (f32, f32),
+    /// The free space at the end of the block that was laid out last.
+    behind: f32,
+    /// How far the annotations of a block with lines may go up from its first
+    /// line, and down from the last.
+    room: [f32; 2],
 }
 
 /// Lays out a styled document. The result's size covers the whole page.
@@ -502,6 +514,10 @@ pub fn layout_document(
         last: last.as_ref(),
         keeps,
         boxes: tree.all().count(),
+        rubies: tree.all().any(|b| b.style.display == Display::RubyText),
+        ahead: (0.0, 0.0),
+        behind: 0.0,
+        room: [0.0; 2],
         tree: &tree,
         doc,
         styles: all,
@@ -637,7 +653,7 @@ impl Fragment {
 
     /// The fragment of a box.
     fn of(b: &BoxNode, w: f32, h: f32) -> Self {
-        Fragment { order: b.order, split: b.split, of: b.of, ..Fragment::new(b.style.clone(), b.node, w, h) }
+        Fragment { solid: b.control.is_some(), order: b.order, split: b.split, of: b.of, ..Fragment::new(b.style.clone(), b.node, w, h) }
     }
 
     fn new(style: Rc<ComputedStyle>, node: Option<NodeId>, w: f32, h: f32) -> Self {
@@ -656,6 +672,7 @@ impl Fragment {
             fixed: false,
             hidden: false,
             order: 0,
+            solid: false,
             stuck: (0.0, 0.0),
             parts: None,
             padding: [0.0; 4],
@@ -1524,7 +1541,9 @@ impl<'a> Layouter<'a> {
         let rtl = f.style.text.rtl;
         let mut anchors = None;
         let scrollable = f.style.is_scroll_container().then(|| scrollable_area(f, [bl, bt, bl + cbw, bt + cbh]));
-        for p in mine {
+        // Fixed ones may be in others that are placed here.
+        let mut mine = std::collections::VecDeque::from(mine);
+        while let Some(p) = mine.pop_front() {
             let edges = [bl, bt, bl + cbw, bt + cbh];
             let area = p.area.unwrap_or(edges);
             let [l, t, r, b]: [f32; 4] = std::array::from_fn(|i| if area[i].is_finite() { area[i] } else { edges[i] });
@@ -1540,7 +1559,7 @@ impl<'a> Layouter<'a> {
                 let a = self.layout_anchored(p, &scene);
                 self.add_anchors(anchors, &a);
                 let inner = f.adopt(a);
-                f.pending.extend(inner);
+                if transformed { mine.extend(inner) } else { f.pending.extend(inner) }
                 continue;
             }
             let mut a = self.layout_absolute(Pending { x: p.x - l, y: p.y - t, ..p }, (r - l).max(0.0), (b - t).max(0.0), rtl);
@@ -1551,7 +1570,7 @@ impl<'a> Layouter<'a> {
                 self.add_anchors(all, &a);
             }
             let inner = f.adopt(a);
-            f.pending.extend(inner);
+            if transformed { mine.extend(inner) } else { f.pending.extend(inner) }
         }
     }
 

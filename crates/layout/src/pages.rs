@@ -57,10 +57,16 @@ pub(crate) struct Pager {
     clipped: bool,
     /// Where the container was before.
     base: f32,
-    /// How far what started at a place and after it has moved.
-    pub moves: Vec<(f32, f32)>,
+    /// How far what started at a place and after it has moved, and the order
+    /// of the box that did.
+    pub moves: Vec<(f32, f32, u32)>,
+    /// That of the box that is divided now.
+    order: u32,
     /// What the boxes around repeat at the start and end of every column.
     around: (f32, f32),
+    /// The box is an item of a flex container or a grid, which may be taller
+    /// than its content.
+    item: bool,
     /// Forced breaks are left out.
     pub flat: bool,
 }
@@ -74,9 +80,22 @@ struct Kid {
     lead: f32,
     /// How much has to stay with the end of it.
     tail: f32,
+    /// There is nothing in it, so nowhere that breaks are better.
+    hollow: bool,
     /// Whether breaks before and after it are forced or to be avoided.
     before: (bool, bool),
     after: (bool, bool),
+}
+
+impl Kid {
+    /// How much has to be together with what comes before.
+    fn start(&self) -> f32 {
+        if self.hollow && self.tail > 0.0 { self.h + self.tail } else { self.lead.max(self.h.min(1.0)) }
+    }
+    /// How much of it there has to be room for, of which there is some.
+    fn need(&self, room: f32) -> f32 {
+        if self.hollow && self.tail > 0.0 && self.h <= room + EPS { self.h + self.tail } else { self.lead }
+    }
 }
 
 /// The space that a box has below its content.
@@ -124,21 +143,32 @@ fn clears(f: &Fragment) -> bool {
 impl Pager {
     pub fn new(heights: &[f32]) -> Pager {
         let heights: Vec<f32> = heights.iter().map(|h| h.max(1.0)).collect();
-        Pager { height: heights.iter().copied().fold(1.0, f32::max), heights, deep: 0.0, starts: vec![0.0], over: Cell::new(false), clip: f32::INFINITY, low: 0.0, clipped: false, base: 0.0, moves: Vec::new(), around: (0.0, 0.0), flat: false }
+        Pager { height: heights.iter().copied().fold(1.0, f32::max), heights, deep: 0.0, starts: vec![0.0], over: Cell::new(false), clip: f32::INFINITY, low: 0.0, clipped: false, base: 0.0, moves: Vec::new(), order: 0, item: false, around: (0.0, 0.0), flat: false }
     }
 
     /// Divides the content of a strip. Gives how tall it has become.
-    pub fn run(&mut self, kids: &mut [Fragment], bottom: f32) -> f32 {
+    pub fn run(&mut self, kids: &mut Vec<Fragment>, lines: &mut Option<Box<[f32]>>, s: &Rc<ComputedStyle>, bottom: f32) -> f32 {
+        if lines.is_some() {
+            let mut f = Fragment::new(s.clone(), None, 0.0, bottom);
+            f.children.extend(std::mem::take(kids));
+            f.lines = lines.take();
+            self.lead_of(&f, 0.0);
+            let grown = self.lines(&mut f, 0.0, 0.0);
+            self.others(&mut f.children, 0.0, grown, true, false);
+            (*kids, *lines) = (f.children.take(), f.lines);
+            return self.low.max(bottom + grown);
+        }
         let all: Vec<usize> = (0..kids.len()).collect();
-        let grown = self.stack(kids, &all, 0.0, 0.0, 0.0);
-        self.others(kids, 0.0, grown);
+        let grown = self.stack(kids, &all, 0.0, 0.0, 0.0, false);
+        self.others(kids, 0.0, grown, false, false);
         self.low.max(bottom + grown)
     }
 
-    /// How far something has moved that was at a place in the strip.
-    pub fn moved(&self, y: f32) -> f32 {
-        let mut best = (f32::NEG_INFINITY, 0.0);
-        for &m in self.moves.iter().filter(|m| m.0 <= y + 0.02) {
+    /// How far something has moved that was at a place in the strip. Boxes
+    /// that come after it do not count.
+    pub fn moved(&self, y: f32, order: u32) -> f32 {
+        let mut best = (f32::NEG_INFINITY, 0.0, 0);
+        for &m in self.moves.iter().filter(|m| m.0 <= y + 0.02 && m.2 < order) {
             if m.0 >= best.0 {
                 best = m;
             }
@@ -292,23 +322,25 @@ impl Pager {
     }
 
     fn kid(&self, f: &Fragment) -> Kid {
-        Kid { y: f.y - shift_of(f), h: f.h, lead: self.lead(f), tail: 0.0, before: wish(f, "break-before"), after: wish(f, "break-after") }
+        Kid { y: f.y - shift_of(f), h: f.h, lead: self.lead(f), tail: 0.0, hollow: divisible(f) && f.lines.is_none() && f.nested.is_none() && !f.children.iter().any(in_flow), before: wish(f, "break-before"), after: wish(f, "break-after") }
     }
 
     /// Divides those boxes that follow each other. `y` is where their container is,
     /// `top` where its content starts there, and `tail` how much has to stay
     /// with the end of the last one. Gives how much taller they are.
-    fn stack(&mut self, kids: &mut [Fragment], which: &[usize], y: f32, top: f32, tail: f32) -> f32 {
+    fn stack(&mut self, kids: &mut [Fragment], which: &[usize], y: f32, top: f32, tail: f32, flex: bool) -> f32 {
         let mut infos: Vec<Kid> = which.iter().map(|&i| &kids[i]).filter(|f| in_flow(f)).map(|f| self.kid(f)).collect();
         for i in (0..infos.len()).rev() {
             let k = &infos[i];
             let after = match infos.get(i + 1) {
-                Some(n) if (k.after.1 || n.before.1) && !k.after.0 && !n.before.0 => n.y - k.y - k.h + n.lead.max(n.h.min(1.0)),
+                Some(n) if (k.after.1 || n.before.1) && !k.after.0 && !n.before.0 => n.y - k.y - k.h + n.start(),
                 Some(_) => 0.0,
                 None => tail,
             };
             // Too much is not kept together.
-            if after > 0.0 && k.lead + after > self.height + EPS {
+            if after > 0.0 && k.hollow && k.h + after <= self.height + EPS {
+                infos[i].tail = after;
+            } else if after > 0.0 && k.lead + after > self.height + EPS {
                 self.over.set(true);
             } else if after > 0.0 {
                 let k = &mut infos[i];
@@ -322,6 +354,8 @@ impl Pager {
         // How far floats have moved, and with them what comes below.
         let mut floated: f32 = 0.0;
         let mut last: Option<(f32, f32)> = None;
+        // The margin of the last one, and where it was.
+        let mut left = (0.0f32, y + top);
         let mut k = 0;
         for &i in which {
             let f = &mut kids[i];
@@ -354,20 +388,23 @@ impl Pager {
             // There may be space before the first one.
             let gap = info.y - f.margin[TOP].max(0.0) > top + EPS;
             let last_ = last.or(gap.then_some((y + top, y + top)));
+            // Margins of items stay, but not the gaps.
+            let kept = flex && left.0 + f.margin[TOP] >= old - left.1 - EPS && old > left.1 + EPS;
+            left = (f.margin[BOTTOM], old + info.h);
             if let (Some((begin, end)), true) = (last_, self.seen(at)) {
                 let next = if begin < end - EPS { self.resume(end) } else { self.next(end) };
                 if forced {
                     self.uses(next);
                     // The margin after a forced break stays.
                     at = next + f.margin[TOP].max(0.0);
-                } else if !self.at_start(at) && self.limit(end - 2.0 * EPS) <= at + EPS && !avoid && last.is_some() && !clears(f) {
+                } else if !self.at_start(at) && self.limit(if last.is_some() { end - 2.0 * EPS } else { end }) <= at + EPS && !avoid && !clears(f) && !kept {
                     // The margin between two columns is gone.
                     let next = self.resume(end);
                     self.uses(next);
                     at = next;
                 } else {
                     let next = self.next(at);
-                    if at + info.lead > self.limit(at) + EPS && !self.at_start(at) {
+                    if at + info.need(self.limit(at) - at) > self.limit(at) + EPS && !self.at_start(at) {
                         self.uses(next);
                         at = next;
                     }
@@ -376,6 +413,7 @@ impl Pager {
             shift = at - old;
             f.y += shift;
             let was = f.h;
+            self.item = flex;
             self.one(f, at, self.base + info.y, info.tail);
             shift += f.h - was;
             last = Some((at, at + f.h));
@@ -386,12 +424,15 @@ impl Pager {
 
     /// Moves markers along with what they are beside, and divides the boxes that
     /// are placed in a box, which has grown.
-    fn others(&mut self, kids: &mut [Fragment], y: f32, grown: f32) {
-        for f in kids.iter_mut().filter(|f| !in_flow(f) && !f.style.is_floating() && f.spanner.is_none()) {
+    fn others(&mut self, kids: &mut [Fragment], y: f32, grown: f32, inline: bool, parallel: bool) {
+        // What is in lines has moved with them.
+        let left = |f: &Fragment| f.style.is_out_of_flow() || !inline;
+        for f in kids.iter_mut().filter(|f| !in_flow(f) && !f.style.is_floating() && f.spanner.is_none() && left(f)) {
             let old = self.base + f.y;
+            let order = if f.order == 0 || parallel { u32::MAX } else { f.order };
             let auto = |i: usize| f.style.inset[i] == Size::Auto;
             if !f.style.is_out_of_flow() || auto(TOP) && auto(BOTTOM) {
-                f.y += self.moved(old) - (y - self.base);
+                f.y += self.moved(old, order) - (y - self.base);
             } else if auto(TOP) {
                 f.y += grown;
             }
@@ -409,17 +450,23 @@ impl Pager {
 
     /// Divides one box, whose border box starts at `y` now, and did at `old`.
     fn one(&mut self, f: &mut Fragment, y: f32, old: f32, tail: f32) {
-        self.moves.push((old, y - old));
+        self.moves.push((old, y - old, f.order));
+        let was = f.h;
+        let item = std::mem::take(&mut self.item);
         if !self.seen(y) {
             return;
         }
         if self.is_whole(f) && (!divisible(f) || y + f.h <= self.limit(y) + EPS) {
             return self.solid(y, f.h);
         }
-        let base = self.base;
-        self.base = old;
+        let (base, order) = (self.base, self.order);
+        (self.base, self.order) = (old, f.order);
+        self.item = item;
         self.divide(f, y, tail);
-        self.base = base;
+        (self.base, self.order) = (base, order);
+        if f.h != was {
+            self.moves.push((old + was, y + f.h - old - was, f.order));
+        }
     }
 
     /// Divides a box that spans all columns of a box in these. Gives where it is
@@ -438,7 +485,7 @@ impl Pager {
     /// Divides a box that has columns itself.
     fn columns_in(&mut self, f: &mut Fragment, y: f32, strip: &crate::columns::Strip) {
         let (dx, dy) = strip.corner;
-        let made = strip.clone().arrange(&mut Vec::new(), Some((self, y + dy)));
+        let made = strip.clone().arrange(&mut Vec::new(), &[], Some((self, y + dy)));
         f.children.retain(|c| c.style.is_out_of_flow());
         for (i, mut c) in made.children.into_iter().enumerate() {
             c.x += dx;
@@ -453,14 +500,14 @@ impl Pager {
     }
 
     fn divide(&mut self, f: &mut Fragment, y: f32, tail: f32) {
-        let (s, was) = (f.style.clone(), f.h);
+        let (s, was, item) = (f.style.clone(), f.h, std::mem::take(&mut self.item));
         let nested = f.nested.take_if(|n| !n.done && !self.flat);
         let part = s.display.is_table_part() || s.display.is_table();
         let (old, deep) = ends(f);
         let auto = matches!(s.height, Size::Auto) || part;
         // What sticks out of a box does not make it taller.
         let fits = |end: f32| end <= f.h - edge(f) + 0.1;
-        let grows = nested.is_none() && auto && (f.lines.is_some() || fits(old));
+        let grows = nested.is_none() && auto && f.lines.as_ref().map_or_else(|| fits(old), |l| !item || fits(l[l.len() - 1]));
         let holds = grows && deep > old && fits(deep);
         let (clip, clipped) = (self.clip, self.clipped);
         self.clipped |= s.overflow_y != Overflow::Visible;
@@ -476,8 +523,11 @@ impl Pager {
         if let Some(strip) = nested {
             self.columns_in(f, y, &strip);
         } else if f.lines.is_some() {
+            let end = f.lines.as_ref().map_or(0.0, |l| l[l.len() - 1]);
             let by = self.lines(f, y, inner);
-            if grows {
+            if grows && item {
+                f.h = f.h.max(end + by + edge(f));
+            } else if grows {
                 f.h += by;
             }
         } else if s.display == Display::Flex && matches!(s.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse) {
@@ -494,38 +544,52 @@ impl Pager {
             let top = s.border(TOP) + f.padding[TOP];
             for (_, _, mut l) in lines {
                 l.sort_by(|&a, &b| f.children[a].y.total_cmp(&f.children[b].y));
-                self.stack(&mut f.children, &l, y, top, inner);
+                self.stack(&mut f.children, &l, y, top, inner, true);
             }
         } else if is_parallel(f) {
             self.beside(f, y, inner);
         } else {
             let top = s.border(TOP) + f.padding[TOP];
             let all: Vec<usize> = (0..f.children.len()).collect();
-            self.stack(&mut f.children, &all, y, top, inner);
+            self.stack(&mut f.children, &all, y, top, inner, false);
         }
-        self.around = around;
         if self.around != (0.0, 0.0) && (!grows || f.children.is_empty()) {
-            // Part of every column is for the edges of those around.
+            // Part of every column is for the edges of those around, and its own.
             let (mut at, mut left) = (y, f.h);
-            while left > self.limit(at) - at + EPS && self.seen(at) {
+            let own = if s.repeats_edges() { edge(f) } else { 0.0 };
+            while left > self.limit(at) - at + own + EPS && self.seen(at) {
                 left -= (self.limit(at) - at).max(0.0);
+                if s.border_box && own > 0.0 {
+                    // The edges of every piece are part of the height.
+                    left -= own + s.border(TOP) + f.padding[TOP];
+                }
                 let next = self.next(at);
                 self.uses(next);
                 at = next;
             }
             f.h = at + left - y;
         }
+        self.around = around;
         if grows && f.lines.is_none() && old.is_finite() {
             let now = ends(f);
             let (old, new) = if holds { (deep, now.1) } else { (old, now.0) };
             // Space that it had left over is used first.
-            let keeps = s.min_height != Size::Auto || s.display == Display::TableCell;
+            let keeps = item || s.min_height != Size::Auto || s.display == Display::TableCell;
             let left = if keeps { (f.h - edge(f) - old).max(0.0) } else { 0.0 };
             f.h += if new > old { (new - old - left).max(0.0) } else if keeps { 0.0 } else { new - old };
             // It grows no further than it may.
             if let Some(max) = crate::definite(&s.max_height, None) {
                 let max = if s.border_box { max } else { max + s.border(TOP) + f.padding[TOP] + edge(f) };
                 f.h = f.h.min(max.max(was));
+            }
+        }
+        // A margin at the end of the content is cut off by the end of a column.
+        if grows && f.lines.is_none() && old.is_finite() {
+            let (end, low) = (y + ends(f).0, y + f.h - edge(f));
+            let margin = f.children.iter().filter(|c| in_flow(c)).map(below).fold(end - y, f32::max);
+            let limit = if self.at_end(end) { end } else { self.limit(end) };
+            if limit < low - EPS && low <= y + margin + EPS && s.min_height == Size::Auto {
+                f.h = limit - y + edge(f);
             }
         }
         // The border at the end is not cut, nor cut off from the content.
@@ -541,7 +605,8 @@ impl Pager {
             }
         }
         let grown = f.h - was;
-        self.others(&mut f.children, y, grown);
+        let parallel = is_parallel(f);
+        self.others(&mut f.children, y, grown, f.lines.is_some(), parallel);
         (self.clip, self.clipped) = (clip, clipped);
         self.low = self.low.max((y + f.h).min(self.clip));
     }
@@ -603,8 +668,9 @@ impl Pager {
             if !fits && after > 0.0 {
                 self.over.set(true);
             }
+            let hollow = r.infos.iter().all(|k| k.hollow);
             let after = if fits { after } else { 0.0 };
-            needs[i] = if after > 0.0 && lead >= r.low - r.start - EPS { (r.low - r.start + after, after) } else { (lead, after) };
+            needs[i] = if after > 0.0 && (lead >= r.low - r.start - EPS || hollow && r.low - r.start + after <= self.height + EPS) { (r.low - r.start + after, after) } else { (lead, after) };
         }
         let mut ends: Vec<[f32; 4]> = Vec::new();
         let mut shift = 0.0;
@@ -644,6 +710,7 @@ impl Pager {
                 c.y += by;
                 let was = c.h;
                 let top = y + info.y + by;
+                self.item = !cells;
                 self.one(c, top, base + info.y, if c.y - by + was >= low - EPS { after } else { 0.0 });
                 let now = by + c.h - was;
                 if !cells || by + info.y + was <= low + by + EPS {
@@ -680,6 +747,15 @@ impl Pager {
                     let by = if last.is_finite() { last - low } else if first.is_finite() { first - top } else { 0.0 };
                     c.y += by;
                 } else if first.is_finite() && last > first {
+                    if let Some(parts) = &c.parts {
+                        // The backgrounds behind cells go where those are.
+                        let moved = parts.iter().map(|&[x0, y0, x1, y1]| {
+                            let near = |e: &&[f32; 4]| (e[0] - y0 - c.y).abs() < 0.1 && (e[1] - y1 - c.y).abs() < 0.1;
+                            let (a, b) = ends.iter().find(near).map_or((y0 + c.y, y1 + c.y), |e| (e[2], e[3]));
+                            [x0, a - first, x1, b - first]
+                        });
+                        c.parts = Some(moved.collect());
+                    }
                     (c.y, c.h) = (first - half, last - first + 2.0 * half);
                 }
             }
@@ -692,9 +768,35 @@ impl Pager {
         let n = old.len() - 1;
         let (orphans, widows) = least_lines(&f.style);
         let mut moved = vec![0.0; n + 1];
-        let mut shift = 0.0;
+        let mut shift: f32 = 0.0;
         let (mut i, mut from) = (0, 0);
-        while i < n {
+        let mut floats: Vec<usize> = (0..f.children.len()).filter(|&k| f.children[k].style.is_floating() && f.children[k].spanner.is_none()).collect();
+        floats.sort_by(|&a, &b| f.children[b].y.total_cmp(&f.children[a].y));
+        // Where floats ended, and how far that has moved.
+        let mut ended: Vec<(f32, f32)> = Vec::new();
+        while i < n || !floats.is_empty() {
+            while let Some(&k) = floats.last().filter(|&&k| i >= n || f.children[k].y < old[i + 1] - EPS) {
+                floats.pop();
+                let c = &mut f.children[k];
+                let was = (c.y, c.y + c.h + c.margin[BOTTOM]);
+                let above = ended.iter().filter(|e| e.0 <= was.0 + EPS).map(|e| e.1).fold(shift, f32::max);
+                let mut at = y + c.y - shift_of(c) + above;
+                let need = self.lead(c);
+                let need = if need >= c.h - EPS { need + c.margin[BOTTOM].max(0.0) } else { need };
+                if self.seen(at) && at + need > self.limit(at) + EPS && !self.at_start(at) {
+                    let next = self.next(at);
+                    self.uses(next);
+                    at = next;
+                }
+                c.y = at - y + shift_of(c);
+                self.one(c, at, self.base + was.0 - shift_of(c), 0.0);
+                ended.push((was.1, c.y + c.h + c.margin[BOTTOM] - was.1));
+            }
+            if i >= n {
+                break;
+            }
+            // Lines below floats go with them.
+            shift = ended.iter().filter(|e| (e.0 - old[i]).abs() < 0.02).map(|e| e.1).fold(shift, f32::max);
             let top = y + old[i] + shift;
             // The end of the box stays with the last line.
             let low = y + old[i + 1] + shift + if i + 1 == n { tail } else { 0.0 };
@@ -705,11 +807,7 @@ impl Pager {
                 if n - k < widows {
                     // Those before the break matter more.
                     let early = n.saturating_sub(widows);
-                    if from == 0 {
-                        k = k.min(early.max(orphans));
-                    } else if early > from {
-                        k = early;
-                    }
+                    k = k.min(early.max(from + orphans));
                 }
                 if i > 0 {
                     self.uses(next);
@@ -719,27 +817,18 @@ impl Pager {
                 }
             }
             moved[i] = shift;
-            self.moves.push((self.base + old[i], y + old[i] + shift - self.base - old[i]));
+            self.moves.push((self.base + old[i], y + old[i] + shift - self.base - old[i], self.order));
             let top = y + old[i] + shift;
             self.solid(top, old[i + 1] - old[i]);
             i += 1;
         }
         moved[n] = shift;
-        self.moves.push((self.base + old[n], y + shift - self.base));
+        self.moves.push((self.base + old[n], y + shift - self.base, self.order));
         if shift != 0.0 {
             let line = |mid: f32| old[1..n].partition_point(|&l| l <= mid);
-            for c in &mut f.children {
+            for c in f.children.iter_mut().filter(|c| !c.style.is_floating() && !c.style.is_out_of_flow()) {
                 c.y += moved[line(c.y + c.h / 2.0)];
             }
-        }
-        for c in f.children.iter_mut().filter(|c| c.style.is_floating()) {
-            let (at, need) = (y + c.y, self.lead(c));
-            if self.seen(at) && at + need > self.limit(at) + EPS && !self.at_start(at) {
-                let next = self.next(at);
-                self.uses(next);
-                c.y += next - at;
-            }
-            self.solid(y + c.y, c.h);
         }
         f.lines = Some(old.iter().zip(&moved).map(|(l, m)| l + m).collect());
         shift
