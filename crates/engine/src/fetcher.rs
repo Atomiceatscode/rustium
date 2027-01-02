@@ -360,7 +360,7 @@ fn decode_part(bytes: &[u8], content_type: &str, fragment: &str) -> Option<Bitma
             let (mime, body) = rustium_net::data::parse(&rustium_url::Url::parse(url).ok()?)?;
             decode_image(&body, &mime)
         };
-        return rustium_paint::render_svg_with(&rustium_net::decode_xml(bytes, content_type).0, 512.0, fragment, &inner);
+        return rustium_paint::render_svg_with(&rustium_net::decode_xml(bytes, content_type).0, 128.0, fragment, &inner);
     }
     decode_picture(bytes).or_else(|| decode_picture(&mend_png(bytes)?))
 }

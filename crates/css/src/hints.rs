@@ -25,7 +25,7 @@ pub const SVG_LENGTHS: &[&str] = &["font-size", "letter-spacing", "word-spacing"
 
 /// The declarations of hints. Many elements have the same ones, and elements
 /// get new styles again and again.
-fn parsed(css: String) -> Rc<[Declaration]> {
+pub(crate) fn parsed(css: String) -> Rc<[Declaration]> {
     type Known = std::collections::HashMap<String, Rc<[Declaration]>>;
     thread_local!(static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default());
     KNOWN.with_borrow_mut(|known| {
@@ -73,6 +73,15 @@ pub fn svg_presentation_attributes(e: &Element, outer: bool) -> Rc<[Declaration]
             }
         } else if SVG_PROPERTIES.contains(&name) && !value.contains([';', '{', '}']) {
             let unit = if SVG_LENGTHS.contains(&name) && value.trim().parse::<f32>().is_ok() { "px" } else { "" };
+            if name == "transform-origin" {
+                // Numbers are lengths in attributes.
+                let _ = write!(css, "{name}:");
+                for w in value.split_ascii_whitespace() {
+                    let _ = write!(css, "{w}{} ", if w.parse::<f32>().is_ok() { "px" } else { "" });
+                }
+                css.push(';');
+                continue;
+            }
             let _ = write!(css, "{name}:{}{unit};", value.trim());
         } else if name == "space" && value == "preserve" {
             css.push_str("white-space:pre;");

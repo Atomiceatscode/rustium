@@ -78,7 +78,7 @@ fn keys(simples: &[Simple]) -> impl Iterator<Item = (u8, u32)> + '_ {
         Simple::Attr { name, .. } => (ATTRIBUTE, hash(ATTRIBUTE, name)),
         Simple::Type(k) => (TYPE, hash(TYPE, k)),
         Simple::Root => (ID, ROOT),
-        Simple::Link => (ATTRIBUTE, LINK),
+        Simple::Link | Simple::AnyLink | Simple::Visited => (ATTRIBUTE, LINK),
         _ => (0, 0),
     })
 }

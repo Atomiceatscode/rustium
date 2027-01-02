@@ -155,6 +155,8 @@ pub(crate) struct Js {
     /// Those of WebTransport, and whether something has come of them.
     pub carriers: HashMap<u32, (rustium_net::Carrier, bool)>,
     pub workers: HashMap<u32, crate::worker::Handle>,
+    /// Something else that answers from outside has been asked, as a database.
+    pub asked: bool,
     pub ports: crate::post::Ports,
     pub blobs: crate::post::BlobUrls,
     /// What the page does with databases, and whether it has just made a
@@ -1162,6 +1164,22 @@ pub(crate) fn ready(vm: &mut Vm) {
     }
 }
 /// Gives a new world the interfaces of the web.
+thread_local!(static READY: std::cell::RefCell<Option<Box<Vm>>> = const { std::cell::RefCell::new(None) });
+/// Does some of the work for the next page on this thread while there is
+/// nothing else to do, as when its document is on the way.
+pub fn prepare() {
+    READY.with_borrow_mut(|r| {
+        r.get_or_insert_with(|| {
+            let mut vm = Box::new(Vm::new());
+            vm.prepare_internal(BOOT, "internal:boot.js");
+            vm
+        });
+    });
+}
+pub(crate) fn new_vm() -> Box<Vm> {
+    READY.take().unwrap_or_else(|| Box::new(Vm::new()))
+}
+
 pub(crate) fn install(vm: &mut Vm) {
     // A running script may be making this world for a frame.
     let mark = vm.mark();
@@ -1373,7 +1391,7 @@ pub fn tidy_with(f: fn()) {
     let _ = TIDY.set(f);
 }
 /// Making a realm takes far more memory than the realm.
-fn tidy() {
+pub(crate) fn tidy() {
     if let Some(f) = TIDY.get() {
         f();
     }

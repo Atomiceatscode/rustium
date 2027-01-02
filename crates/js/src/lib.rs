@@ -17,6 +17,7 @@ pub mod object;
 pub mod parser;
 mod proxy;
 pub mod regex;
+mod roomy;
 pub mod scope;
 pub mod shared;
 pub mod string;

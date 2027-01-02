@@ -581,8 +581,13 @@ impl Layouter<'_> {
         let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
         let gap = resolve_gap(&s.column_gap, None);
         let (mut min, mut max, mut n) = (0.0f32, 0.0f32, 0);
-        if !row && s.flex_wrap != FlexWrap::Nowrap && (self.basis.is_some() || least_lines(s) > 1) {
-            return self.wrapped_columns(id, self.basis);
+        let most = match &s.max_height {
+            Size::Lp(l) if !l.has_pct() => Some((unit(l.resolve(0.0)) - if s.border_box { self.edges(id, 0.0).bp_v() } else { 0.0 }).max(0.0)),
+            _ => None,
+        };
+        let height = self.basis.or(most);
+        if !row && s.flex_wrap != FlexWrap::Nowrap && (height.is_some() || least_lines(s) > 1) {
+            return self.wrapped_columns(id, height);
         }
         let mut wide = Vec::new();
         for &c in &self.tree.get(id).children {

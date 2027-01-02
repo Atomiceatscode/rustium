@@ -123,6 +123,11 @@ impl ComputedStyle {
     }
 
     /// The address of the picture used as the marker of a list item.
+    /// The gradient that is the marker of a list item.
+    pub fn list_gradient(&self) -> Option<Image> {
+        let i = crate::properties::image(&mut Cursor::new(self.raw("list-style-image")?, Units::default()))?;
+        (!matches!(i, Image::None | Image::Url(_) | Image::Fade(_))).then_some(i)
+    }
     pub fn list_image(&self) -> Option<std::rc::Rc<str>> {
         match crate::properties::image(&mut Cursor::new(self.raw("list-style-image")?, Units::default()))? {
             Image::Url(u) => Some(u),

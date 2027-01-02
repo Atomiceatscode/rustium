@@ -77,6 +77,8 @@ pub enum Simple {
     Root,
     Empty,
     Link,
+    AnyLink,
+    Visited,
     Checked,
     Enabled,
     Disabled,
@@ -290,7 +292,14 @@ pub struct MatchContext {
     pub carousels: Rc<Carousels>,
     /// The pseudo-element that rules are being found for.
     pub part: std::cell::Cell<Option<PseudoElement>>,
+    /// Whether the user has been where a link goes, if they have been anywhere.
+    pub visited: Option<Visited>,
+    /// Rules are being found for what is in a visited link, which must stay
+    /// unknown to the page.
+    pub within_visited: std::cell::Cell<bool>,
 }
+
+type Visited = Rc<dyn Fn(&Document, NodeId) -> bool>;
 
 fn pack(a: u32, b: u32, c: u32) -> u32 {
     (a.min(1023) << 20) | (b.min(1023) << 10) | c.min(1023)
@@ -1081,7 +1090,8 @@ impl<'a> Parser<'a> {
             "host" => Simple::Host(None),
             "scope" => Simple::Scope,
             "empty" => Simple::Empty,
-            "link" | "any-link" | "-webkit-any-link" => Simple::Link,
+            "link" => Simple::Link,
+            "any-link" | "-webkit-any-link" => Simple::AnyLink,
             "checked" => Simple::Checked,
             "enabled" => Simple::Enabled,
             "disabled" => Simple::Disabled,
@@ -1133,7 +1143,8 @@ impl<'a> Parser<'a> {
             "fullscreen" | "-webkit-full-screen" => Simple::Layer(3),
             "active-view-transition" => Simple::Moving(None),
             "picture-in-picture" => Simple::State(FLOATING),
-            "visited" | "autofill" | "-webkit-autofill" | "volume-locked" => Simple::Never,
+            "visited" => Simple::Visited,
+            "autofill" | "-webkit-autofill" | "volume-locked" => Simple::Never,
             "target-current" => Simple::Carousel(carousel::CURRENT, true),
             "target-before" => Simple::Carousel(carousel::BEFORE, true),
             "target-after" => Simple::Carousel(carousel::AFTER, true),
@@ -1609,7 +1620,7 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
         Simple::Universal => true,
         Simple::Type(t) => {
             if e.ns == Namespace::Html {
-                e.name.eq_ignore_ascii_case(t)
+                e.name == **t || e.name.eq_ignore_ascii_case(t) && !doc.is_in_xml(n)
             } else {
                 e.name == **t
             }
@@ -1640,7 +1651,9 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
                 _ => true,
             })
         }
-        Simple::Link => is_link(e),
+        Simple::AnyLink => is_link(e),
+        Simple::Link => is_link(e) && !(ctx.within_visited.get() && has_visited(doc, n, ctx)),
+        Simple::Visited => ctx.within_visited.get() && is_link(e) && has_visited(doc, n, ctx),
         Simple::Checked => match e.name.as_str() {
             "input" => {
                 let ty = e.attr("type").unwrap_or("");
@@ -1883,6 +1896,9 @@ fn attr_matches(op: AttrOp, v: &str, want: &str, ignore_case: bool) -> bool {
     }
 }
 
+fn has_visited(doc: &Document, n: NodeId, ctx: &MatchContext) -> bool {
+    ctx.visited.as_ref().is_some_and(|v| v(doc, n))
+}
 pub fn is_link(e: &Element) -> bool {
     link_address(e).is_some()
 }

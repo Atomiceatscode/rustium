@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Notes what memory is used for: see `heap.rs`.
+heap = []
+
 [dependencies]
 rustium-url.workspace = true
 rustium-dom.workspace = true
@@ -18,7 +22,7 @@ rustium-gate.workspace = true
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 softbuffer = "0.4"
 winit = "0.30"
-mimalloc = { version = "0.1", default-features = false, features = ["v2"] }
+mimalloc = { version = "0.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

@@ -517,6 +517,64 @@ pub fn tongue(tag: &str) -> (Locale, Casing, [u8; 2]) {
     (Locale::from_tag(tag), Casing::from_tag(tag), <[u8; 2]>::try_from(code.as_bytes()).unwrap_or(*b"  "))
 }
 
+/// Quotation marks and those inside of them, as the CLDR has them.
+pub const QUOTATIONS: [[&str; 4]; 20] = [
+    ["\u{201c}", "\u{201d}", "\u{2018}", "\u{2019}"],
+    ["\u{ab}", "\u{bb}", "\u{2039}", "\u{203a}"],
+    ["\u{ab}", "\u{bb}", "\u{ab}", "\u{bb}"],
+    ["\u{ab}", "\u{bb}", "\u{201c}", "\u{201d}"],
+    ["\u{ab}", "\u{bb}", "\u{201e}", "\u{201c}"],
+    ["\u{ab}", "\u{bb}", "\u{2018}", "\u{2019}"],
+    ["\u{201e}", "\u{201c}", "\u{201a}", "\u{2018}"],
+    ["\u{201e}", "\u{201d}", "\u{ab}", "\u{bb}"],
+    ["\u{201e}", "\u{201d}", "\u{bb}", "\u{ab}"],
+    ["\u{201e}", "\u{201d}", "\u{201a}", "\u{2019}"],
+    ["\u{201e}", "\u{201d}", "\u{2018}", "\u{2019}"],
+    ["\u{201e}", "\u{201d}", "\u{2019}", "\u{2019}"],
+    ["\u{201e}", "\u{201c}", "\u{ab}", "\u{bb}"],
+    ["\u{201e}", "\u{201c}", "\u{201e}", "\u{201c}"],
+    ["\u{201e}", "\u{201c}", "\u{2019}", "\u{2018}"],
+    ["\u{201d}", "\u{201d}", "\u{2019}", "\u{2019}"],
+    ["\u{201d}", "\u{201c}", "\u{2019}", "\u{2018}"],
+    ["\u{300c}", "\u{300d}", "\u{300e}", "\u{300f}"],
+    ["\u{2018}", "\u{2019}", "\u{2018}", "\u{2019}"],
+    ["\u{2018}", "\u{2019}", "\u{201c}", "\u{201d}"],
+];
+
+/// Which of these are used with a language.
+pub fn quotation(tag: &str) -> u8 {
+    let tag = tag.trim().to_ascii_lowercase();
+    let mut parts = tag.split(['-', '_']);
+    let language = parts.next().unwrap_or("");
+    let has = |p: &str| tag.split(['-', '_']).skip(1).any(|t| t == p);
+    match language {
+        "fr" if has("ch") => 1,
+        "am" | "fa" | "rm" | "gsw" => 1,
+        "fr" | "hy" => 2,
+        "es" if parts.next().is_some_and(|r| r != "es") => 0,
+        "pt" if !has("pt") => 0,
+        "it" | "es" | "pt" | "ca" | "el" | "sq" | "br" | "bm" => 3,
+        "ru" | "uk" | "be" | "ky" => 4,
+        "nb" | "nn" | "no" => 5,
+        "de" | "cs" | "sk" | "sl" | "is" | "hsb" | "dsb" | "lb" | "bg" => 6,
+        "pl" | "ro" => 7,
+        "hu" => 8,
+        "hr" => 9,
+        "bs" => 10,
+        "sr" => 11,
+        "et" => 12,
+        "lt" => 13,
+        "mk" => 14,
+        "he" | "iw" | "fi" | "sv" => 15,
+        "ar" => 16,
+        "ja" | "yue" => 17,
+        "zh" if has("hant") || !has("hans") && (has("tw") || has("hk") || has("mo")) => 17,
+        "nl" => 18,
+        "cy" | "ia" => 19,
+        _ => 0,
+    }
+}
+
 impl Locale {
     pub fn from_tag(tag: &str) -> Locale {
         let tag = tag.trim().to_ascii_lowercase();
@@ -597,6 +655,8 @@ pub struct TextStyle {
     pub casing: Casing,
     /// The code of the language, from `lang`.
     pub language: [u8; 2],
+    /// Which of the known kinds of quotation marks that language has.
+    pub quotation: u8,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
     pub text_indent: TextIndent,
@@ -873,6 +933,8 @@ pub enum ContentItem {
     NoOpenQuote,
     NoCloseQuote,
     Url(Rc<str>),
+    /// A gradient.
+    Image(Image),
 }
 
 pub const TOP: usize = 0;
@@ -932,6 +994,9 @@ pub struct ComputedStyle {
     /// Nothing for `auto`.
     pub outline_style: Option<BorderStyle>,
     pub outline_color: Option<Color>,
+    /// In a link that has been visited: what this is without that, which is
+    /// all that pages may know.
+    pub plain: Option<Rc<ComputedStyle>>,
     pub outline_offset: f32,
     pub opacity: f32,
     pub box_shadow: Rc<[Shadow]>,
@@ -1032,6 +1097,7 @@ impl Default for TextStyle {
             locale: Locale::Other,
             casing: Casing::Other,
             language: *b"  ",
+            quotation: 0,
             line_height: LineHeight::Normal,
             text_align: TextAlign::Start,
             text_indent: TextIndent::default(),
@@ -1118,6 +1184,7 @@ impl Default for ComputedStyle {
             outline_width: 3.0,
             outline_style: Some(BorderStyle::None),
             outline_color: None,
+            plain: None,
             outline_offset: 0.0,
             opacity: 1.0,
             box_shadow: Rc::new([]),
@@ -1218,7 +1285,7 @@ impl ComputedStyle {
         }
         follow!(
             color font_family font_size size_origin font_weight italic
-            font_options locale casing language line_height text_transform overflow_wrap word_break line_break
+            font_options locale casing language quotation line_height text_transform overflow_wrap word_break line_break
             hyphens wrap_style tab_size letter_spacing word_spacing shadow
             quotes list_style_type list_style_inside visible cursor pointer_events
             no_select caption_bottom fill stroke stroke_width stroke_part
@@ -1256,11 +1323,53 @@ impl ComputedStyle {
         }
     }
 
+    /// This with the colors that something in a visited link has.
+    pub fn as_visited(plain: Rc<ComputedStyle>, v: &ComputedStyle) -> ComputedStyle {
+        let mut s = (*plain).clone();
+        let tint = |a: Color, b: Color| Color { a: a.a, ..b };
+        s.text_mut().color = tint(plain.text.color, v.text.color);
+        s.background_color = v.background_color;
+        s.border_color = v.border_color;
+        s.outline_color = v.outline_color;
+        s.text_decoration_color = v.text_decoration_color;
+        for name in ["fill", "stroke", "column-rule-color", "caret-color", "-webkit-text-fill-color", "-webkit-text-stroke-color", "text-emphasis-color"] {
+            if plain.raw(name) != v.raw(name) {
+                s.set_raw(name, v.raw(name).cloned());
+            }
+        }
+        s.plain = Some(plain);
+        s
+    }
+
     /// The color of lines at the text.
     pub fn line_color(&self) -> Color {
         self.text_decoration_color.unwrap_or_else(|| self.text_stroke().filter(|t| t.1.a > 0).map_or_else(|| self.text_fill(), |t| t.1))
     }
 
+    /// Whether another style differs only in properties that are not inherited
+    /// and that say nothing else to what is inside.
+    pub(crate) fn only_sized(&self, o: &ComputedStyle) -> bool {
+        // Most changes are of something else, which is quickly seen.
+        if !Rc::ptr_eq(&self.text, &o.text) && self.text != o.text || self.display != o.display || self.position != o.position {
+            return false;
+        }
+        let s = ComputedStyle {
+            width: o.width.clone(),
+            height: o.height.clone(),
+            min_width: o.min_width.clone(),
+            min_height: o.min_height.clone(),
+            max_width: o.max_width.clone(),
+            max_height: o.max_height.clone(),
+            margin: o.margin.clone(),
+            padding: o.padding.clone(),
+            inset: o.inset.clone(),
+            opacity: o.opacity,
+            transform: o.transform.clone(),
+            background_color: o.background_color,
+            ..self.clone()
+        };
+        s == *o
+    }
     /// Whether another style differs only in ways that leave the layout alone.
     pub fn paints_only(&self, o: &ComputedStyle) -> bool {
         let s = ComputedStyle {
@@ -1279,6 +1388,7 @@ impl ComputedStyle {
             outline_width: o.outline_width,
             outline_style: o.outline_style,
             outline_color: o.outline_color,
+            plain: o.plain.clone(),
             outline_offset: o.outline_offset,
             text_decoration_color: o.text_decoration_color,
             restyled: o.restyled,

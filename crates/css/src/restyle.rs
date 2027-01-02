@@ -833,7 +833,8 @@ impl Stylist {
                             o
                         }
                         o => {
-                            changed = true;
+                            // Nothing inside can tell how large this is, unless it asks.
+                            changed = crate::properties::asked_parent() || !o.as_ref().is_some_and(|o| o.only_sized(&new));
                             // Queries can ask for anything about a container.
                             let named = |s: &ComputedStyle| s.raw("container-type").is_some() || s.raw("container-name").is_some();
                             let about = |s: &ComputedStyle| (s.raw("container-type").cloned(), s.raw("container-name").cloned(), s.text.font_size, s.text.writing_mode);

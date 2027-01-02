@@ -263,7 +263,8 @@ impl Stylesheet {
         let mut i = 0;
         while i < t.len() {
             match &t[i] {
-                Token::Whitespace | Token::Cdo | Token::Cdc | Token::Semicolon => i += 1,
+                Token::Whitespace => i += 1,
+                Token::Cdo | Token::Cdc if !ctx.inside => i += 1,
                 Token::AtKeyword(name) => i = self.at_rule(name, t, i + 1, ctx),
                 _ => {
                     let open = find_top_level(t, i, |t| *t == Token::OpenCurly);
@@ -291,7 +292,9 @@ impl Stylesheet {
             return after;
         }
         let early = !self.late && !ctx.inside;
-        self.late |= !(ctx.inside || matches!(name, "import" | "namespace" | "charset" | "layer" if !has_block));
+        // What means nothing is as if it was not there.
+        let known = has_block && !matches!(name, "import" | "namespace" | "charset");
+        self.late |= !ctx.inside && known;
         let ctx = &Context { inside: true, ..ctx.clone() };
         match name {
             "media" if has_block => {
@@ -563,6 +566,9 @@ fn any_declaration(t: &[Token]) -> Option<Declaration> {
         }
     }
     let custom = name.starts_with("--");
+    if crate::substitute::has_loose(value) {
+        return None;
+    }
     if (value.is_empty() && !custom) || value.contains(&Token::BadString) {
         return None;
     }

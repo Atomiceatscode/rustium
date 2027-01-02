@@ -1,0 +1,485 @@
+{
+ "measured": "January 2027",
+ "system": "Windows 10",
+ "versions": [
+  "Rustium 0.1.0",
+  "blood-browser 0.1.14"
+ ],
+ "tests": [
+  {
+   "group": "speed",
+   "name": "Recursive calls",
+   "rustium": 74.7,
+   "blood": 97.1,
+   "unit": "ms",
+   "higher_is_better": false
+  },
+  {
+   "group": "speed",
+   "name": "Whole numbers in a loop",
+   "rustium": 192.0,
+   "blood": 1052.0,
+   "unit": "ms",
+   "higher_is_better": false
+  },
+  {
+   "group": "speed",
+   "name": "Fractions in a loop",
+   "rustium": 36.8,
+   "blood": 436.4,
+   "unit": "ms",
+   "higher_is_better": false
+  },
+  {
+   "group": "speed",
+   "name": "Typed arrays",
+   "rustium": 77.2,
+   "blood": 418.0,
+   "unit": "ms",
+   "higher_is_better": false
+  },
+  {
+   "group": "speed",
+   "name": "Objects",
+   "rustium": 181.7,
+   "blood": 483.5,
+   "unit": "ms",
+   "higher_is_better": false
+  },
+  {
+   "group": "speed",
+   "name": "Sorting",
+   "rustium": 170.3,
+   "blood": 153.5,
+   "unit": "ms",
+   "higher_is_better": false
+  },
+  {
+   "group": "speed",
+   "name": "Maps",
+   "rustium": 255.5,
+   "blood": 343.5,
+   "unit": "ms",
+   "higher_is_better": false
+  },
+  {
+   "group": "speed",
+   "name": "Text",
+   "rustium": 78.0,
+   "blood": 102.9,
+   "unit": "ms",
+   "higher_is_better": false
+  },
+  {
+   "group": "speed",
+   "name": "Making elements",
+   "rustium": 95.8,
+   "blood": 70.7,
+   "unit": "ms",
+   "higher_is_better": false
+  },
+  {
+   "group": "speed",
+   "name": "Layout",
+   "rustium": 521.1,
+   "blood": 113.5,
+   "unit": "ms",
+   "higher_is_better": false
+  },
+  {
+   "group": "speed",
+   "name": "WebAssembly",
+   "rustium": 25.9,
+   "blood": 262.1,
+   "unit": "ms",
+   "higher_is_better": false
+  },
+  {
+   "group": "features",
+   "name": "Plays MP4 video",
+   "rustium": true,
+   "blood": false,
+   "unit": "",
+   "higher_is_better": true
+  },
+  {
+   "group": "features",
+   "name": "Plays WebM video",
+   "rustium": true,
+   "blood": false,
+   "unit": "",
+   "higher_is_better": true
+  },
+  {
+   "group": "features",
+   "name": "Plays MP3 audio",
+   "rustium": true,
+   "blood": false,
+   "unit": "",
+   "higher_is_better": true
+  },
+  {
+   "group": "features",
+   "name": "Web Audio",
+   "rustium": true,
+   "blood": false,
+   "unit": "",
+   "higher_is_better": true
+  },
+  {
+   "group": "features",
+   "name": "WebGL 2",
+   "rustium": true,
+   "blood": true,
+   "unit": "",
+   "higher_is_better": true
+  },
+  {
+   "group": "features",
+   "name": "WebAssembly SIMD",
+   "rustium": true,
+   "blood": true,
+   "unit": "",
+   "higher_is_better": true
+  },
+  {
+   "group": "features",
+   "name": "WebRTC",
+   "rustium": true,
+   "blood": false,
+   "unit": "",
+   "higher_is_better": true
+  },
+  {
+   "group": "features",
+   "name": "Video encoding (WebCodecs)",
+   "rustium": true,
+   "blood": false,
+   "unit": "",
+   "higher_is_better": true
+  },
+  {
+   "group": "features",
+   "name": "IndexedDB",
+   "rustium": true,
+   "blood": true,
+   "unit": "",
+   "higher_is_better": true
+  },
+  {
+   "group": "features",
+   "name": "Web workers",
+   "rustium": true,
+   "blood": true,
+   "unit": "",
+   "higher_is_better": true
+  },
+  {
+   "group": "features",
+   "name": "View transitions",
+   "rustium": true,
+   "blood": true,
+   "unit": "",
+   "higher_is_better": true
+  },
+  {
+   "group": "starting",
+   "name": "Open a small page and print it",
+   "rustium": 105,
+   "blood": 14,
+   "unit": "ms",
+   "higher_is_better": false
+  },
+  {
+   "group": "starting",
+   "name": "Open a small page and take a picture",
+   "rustium": 109,
+   "blood": 31,
+   "unit": "ms",
+   "higher_is_better": false
+  },
+  {
+   "group": "starting",
+   "name": "Memory for a long article",
+   "rustium": 236.9,
+   "blood": 57.8,
+   "unit": "MB",
+   "higher_is_better": false
+  },
+  {
+   "group": "drawing",
+   "name": "Pages drawn correctly (web-platform-tests, css)",
+   "rustium": 81.5,
+   "blood": 67.2,
+   "unit": "%",
+   "higher_is_better": true
+  }
+ ],
+ "reftests": {
+  "chosen": 1000,
+  "of": 24096,
+  "seed": 1
+ },
+ "areas": {
+  "CSS2": [
+   257,
+   252,
+   264
+  ],
+  "compositing": [
+   2,
+   1,
+   2
+  ],
+  "css-align": [
+   2,
+   2,
+   4
+  ],
+  "css-anchor-position": [
+   3,
+   0,
+   5
+  ],
+  "css-animations": [
+   2,
+   1,
+   2
+  ],
+  "css-backgrounds": [
+   24,
+   22,
+   27
+  ],
+  "css-borders": [
+   10,
+   6,
+   13
+  ],
+  "css-box": [
+   4,
+   0,
+   4
+  ],
+  "css-break": [
+   34,
+   10,
+   40
+  ],
+  "css-cascade": [
+   3,
+   3,
+   3
+  ],
+  "css-color": [
+   13,
+   13,
+   13
+  ],
+  "css-color-hdr": [
+   0,
+   0,
+   1
+  ],
+  "css-conditional": [
+   4,
+   1,
+   4
+  ],
+  "css-contain": [
+   11,
+   7,
+   12
+  ],
+  "css-content": [
+   4,
+   5,
+   5
+  ],
+  "css-counter-styles": [
+   7,
+   11,
+   15
+  ],
+  "css-display": [
+   8,
+   10,
+   13
+  ],
+  "css-flexbox": [
+   32,
+   28,
+   32
+  ],
+  "css-fonts": [
+   9,
+   6,
+   13
+  ],
+  "css-forms": [
+   1,
+   1,
+   1
+  ],
+  "css-gaps": [
+   4,
+   1,
+   31
+  ],
+  "css-grid": [
+   26,
+   20,
+   66
+  ],
+  "css-highlight-api": [
+   4,
+   1,
+   4
+  ],
+  "css-images": [
+   16,
+   9,
+   22
+  ],
+  "css-inline": [
+   9,
+   6,
+   12
+  ],
+  "css-lists": [
+   10,
+   8,
+   14
+  ],
+  "css-masking": [
+   12,
+   6,
+   14
+  ],
+  "css-multicol": [
+   14,
+   10,
+   17
+  ],
+  "css-overflow": [
+   15,
+   8,
+   25
+  ],
+  "css-page": [
+   6,
+   6,
+   12
+  ],
+  "css-position": [
+   8,
+   8,
+   10
+  ],
+  "css-pseudo": [
+   13,
+   8,
+   13
+  ],
+  "css-ruby": [
+   1,
+   0,
+   5
+  ],
+  "css-scroll-snap": [
+   1,
+   1,
+   1
+  ],
+  "css-scrollbars": [
+   0,
+   0,
+   1
+  ],
+  "css-shadow": [
+   4,
+   4,
+   4
+  ],
+  "css-shapes": [
+   8,
+   5,
+   9
+  ],
+  "css-sizing": [
+   17,
+   14,
+   22
+  ],
+  "css-tables": [
+   4,
+   4,
+   4
+  ],
+  "css-text": [
+   56,
+   47,
+   64
+  ],
+  "css-text-decor": [
+   6,
+   4,
+   9
+  ],
+  "css-transforms": [
+   27,
+   26,
+   31
+  ],
+  "css-ui": [
+   36,
+   36,
+   36
+  ],
+  "css-values": [
+   1,
+   1,
+   3
+  ],
+  "css-variables": [
+   4,
+   4,
+   4
+  ],
+  "css-viewport": [
+   4,
+   4,
+   6
+  ],
+  "css-will-change": [
+   2,
+   1,
+   2
+  ],
+  "css-writing-modes": [
+   46,
+   30,
+   51
+  ],
+  "filter-effects": [
+   16,
+   11,
+   19
+  ],
+  "mediaqueries": [
+   3,
+   3,
+   3
+  ],
+  "motion": [
+   5,
+   0,
+   6
+  ],
+  "selectors": [
+   7,
+   7,
+   7
+  ]
+ }
+}

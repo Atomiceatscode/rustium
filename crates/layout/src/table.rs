@@ -323,6 +323,17 @@ fn is_fixed(s: &ComputedStyle) -> bool {
 }
 
 impl Layouter<'_> {
+    /// Text in a cell has the lines of its row and row group, too.
+    fn lines_across(&mut self, g: &TableGrid, row: usize) -> usize {
+        let depth = self.decorations.len();
+        let group = g.groups.iter().find(|(_, r)| r.contains(&row)).map(|g| g.0);
+        for b in group.into_iter().chain(g.rows.get(row).copied()) {
+            let s = self.tree.get(b).style.clone();
+            self.push_decoration(&s);
+        }
+        depth
+    }
+
     /// Whether something in a cell is sized by the height of the cell.
     fn fills_cell(&self, id: BoxId) -> bool {
         self.tree.get(id).children.iter().any(|&k| {
@@ -561,7 +572,9 @@ impl Layouter<'_> {
         for c in &g.cells {
             let cw = full_width(c);
             let natural = Constraint { auto_height: true, ..Constraint::new(cw, None, Width::Exact(cw)) };
+            let depth = self.lines_across(&g, c.row);
             let f = self.layout(c.id, natural);
+            self.decorations.truncate(depth);
             let s = self.style(c.id);
             if s.vertical_align == VerticalAlign::Baseline {
                 ascents[c.row] = ascents[c.row].max(f.first_baseline.unwrap_or(0.0));
@@ -718,7 +731,9 @@ impl Layouter<'_> {
                 // Now that its lines have a length, they are laid out for that,
                 // and what is left is beside them.
                 let across = span_width(c);
+                let depth = self.lines_across(&g, c.row);
                 f = self.layout(c.id, Constraint { height: Some(h), cbh: Some(h), ..Constraint::new(across, None, Width::Exact(across)) });
+                self.decorations.truncate(depth);
                 let alone = Constraint { auto_height: true, ..Constraint::new(h, None, Width::Exact(h)) };
                 let free = (across - self.measure(inner, alone).h).max(0.0);
                 let shift = match self.style(c.id).vertical_align {
@@ -735,7 +750,9 @@ impl Layouter<'_> {
             if turned.is_none() && !cut && sized && self.fills_cell(c.id) {
                 // Percentages are of the height that the cell got.
                 let cw = full_width(c);
+                let depth = self.lines_across(&g, c.row);
                 f = self.layout(c.id, Constraint { height: Some(h), cbh: Some(h), ..Constraint::new(cw, None, Width::Exact(cw)) });
+                self.decorations.truncate(depth);
                 let e = self.edges(c.id, 0.0);
                 content = f.children.iter().filter(|k| !k.style.is_out_of_flow()).map(|k| k.y + k.h + k.margin[BOTTOM]).fold(e.bp(TOP), f32::max) + e.bp(BOTTOM);
             }

@@ -39,6 +39,17 @@ pub(crate) struct Segment {
     loose: Option<OverflowWrap>,
     /// How far an annotation goes over the text beside it.
     over: f32,
+    /// Justified lines can have space after this, though it is not one, and
+    /// before these glyphs of it.
+    after: bool,
+    within: Option<Rc<[u32]>>,
+}
+
+impl Segment {
+    /// How many places for more space there are inside of it.
+    fn places(&self) -> u32 {
+        self.within.as_ref().map_or(0, |w| w.len() as u32)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -252,6 +263,39 @@ impl Flattener {
     }
 }
 
+/// Whether justified lines have space between all letters.
+fn by_letter(s: &ComputedStyle) -> bool {
+    s.raw("text-justify").is_some_and(|v| v.iter().any(|t| t.is_ident("inter-character") || t.is_ident("distribute")))
+}
+
+/// Where in the `n` bytes at `from` a justified line can have more space:
+/// before characters, or in front of all of it at 0. After spaces is
+/// another matter.
+fn spread_places(text: &str, from: usize, n: usize, s: &ComputedStyle) -> Vec<u32> {
+    let letters = by_letter(s);
+    if s.raw("text-justify").is_some_and(|v| v.iter().any(|t| t.is_ident("inter-word"))) {
+        return Vec::new();
+    }
+    // Their letters are joined.
+    let cursive = |c: char| matches!(c as u32, 0x600..=0x8ff | 0x1800..=0x18af | 0xa840..=0xa87f | 0xfb50..=0xfdff | 0xfe70..=0xfefc);
+    let piece = &text[from..from + n];
+    if !letters && piece.is_ascii() && text[..from].ends_with(|c: char| c.is_ascii()) {
+        return Vec::new();
+    }
+    let wide = |c: char| matches!(c as u32, 0x2e80..=0x312f | 0x3190..=0x9fff | 0xf900..=0xfaff | 0xfe30..=0xfe4f | 0xff00..=0xffef | 0x1f000..=0x1faff | 0x20000..=0x3ffff);
+    let unseen = |c: &char| !crate::spacing::is_mark(*c) && !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+    let mut last = text[..from].chars().rev().find(unseen);
+    let mut out = Vec::new();
+    for (i, c) in piece.char_indices().filter(|(_, c)| unseen(c)) {
+        let joined = last.is_none_or(|p| is_collapsible(p) || p == '\u{a0}');
+        if !joined && (letters && !(cursive(c) && last.is_some_and(cursive)) || wide(c) || last.is_some_and(wide)) {
+            out.push(i as u32);
+        }
+        last = Some(c);
+    }
+    out
+}
+
 /// Whether a new line in the source between two texts goes away, instead of
 /// becoming a space (CSS Text 3 §4.1.3).
 fn joins(before: &str, rest: &str, s: &TextStyle) -> bool {
@@ -425,7 +469,9 @@ impl Layouter<'_> {
         // The last piece of text and its final character, while the next one
         // can still be kerned against it.
         let mut previous: Option<(usize, BoxId, char)> = None;
-        let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false, hyphen: 0.0, hyphen_at: 0, level: 0, base: 0, tab: false, visible: false, loose: None, over: 0.0 };
+        let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false, hyphen: 0.0, hyphen_at: 0, level: 0, base: 0, tab: false, visible: false, loose: None, over: 0.0, after: false, within: None };
+        let justify = |s: &ComputedStyle, name| s.raw(name).is_some_and(|v| v.iter().any(|t| t.is_ident("justify")));
+        let spread = b.style.text.text_align == TextAlign::Justify || justify(&b.style, "text-align-last");
         // The inline boxes around the current item.
         let mut around = vec![id];
         // Where the edges of boxes keep letters apart.
@@ -446,6 +492,8 @@ impl Layouter<'_> {
                 Flat::Close(_) => drop(around.pop()),
                 _ => {}
             }
+            // Tabs in markers have their own stops.
+            let marked = if f.text.contains('\t') { around.iter().rev().copied().find(|b| tree.get(*b).is_marker) } else { None };
             let joins = match item {
                 Flat::Ruby(_) | Flat::RubyEnd(_) => false,
                 Flat::Open(c) | Flat::Close(c) => {
@@ -482,7 +530,9 @@ impl Layouter<'_> {
                 Flat::Break(c) => out.push(plain(Kind::Break(c))),
                 Flat::Marker(m, s) => {
                     let width = self.shape_metrics(s, &m.style).advance;
-                    out.push(Segment { width, ..plain(Kind::Marker(m, s)) });
+                    let alone = matches!(f.items.get(index + 1), Some(Flat::Text(_, a, e)) if &f.text[*a..*e] == "\u{200b}");
+                    let breakable = wraps(&b.style) && !alone;
+                    out.push(Segment { width, breakable, ..plain(Kind::Marker(m, s)) });
                 }
                 Flat::Atomic(c) => {
                     let breakable = match next_content(&f.items, index, &around) {
@@ -499,6 +549,9 @@ impl Layouter<'_> {
                         }
                         None => false,
                     };
+                    if let Some(l) = out.iter_mut().rev().find(|s| matches!(s.kind, Kind::Text(..) | Kind::Atomic(_))).filter(|_| spread) {
+                        l.after = matches!(l.kind, Kind::Text(..)) && l.space == 0.0 && by_letter(&b.style);
+                    }
                     out.push(Segment { breakable, ..plain(Kind::Atomic(c)) })
                 }
                 Flat::Text(c, start, end) => {
@@ -565,7 +618,7 @@ impl Layouter<'_> {
                         let (mut shaped, mut space) = if tab { (self.fonts.shape(" ", &s.text), 0.0) } else { self.shape_piece(piece, word.len(), around, &s.text, to) };
                         if tab {
                             // It gets its size when the line does.
-                            shaped.width = self.tab_stop(s);
+                            shaped.width = self.tab_stop(marked.map_or(&b.style, |b| &tree.get(b).style), s.text.tab_size);
                             if wrap && !stays {
                                 space = std::mem::take(&mut shaped.width);
                             }
@@ -582,6 +635,21 @@ impl Layouter<'_> {
                             shaped.width = shaped.width.max(-room);
                             space = space.max(-room - shaped.width);
                             room += shaped.width + space;
+                        }
+                        let mut within = None;
+                        if spread && !tab {
+                            let places = spread_places(&f.text, from_at, word.len(), s);
+                            let before = out.iter_mut().rev().find(|s| matches!(s.kind, Kind::Text(..) | Kind::Atomic(_) | Kind::Break(_)));
+                            if let Some(l) = before.filter(|l| l.spaces == 0 && places.first() == Some(&0)) {
+                                l.after = true;
+                            }
+                            let find = |p: &u32| match to {
+                                Some(true) => shaped.glyphs.iter().rposition(|g| g.at == *p).map(|i| i as u32 + 1),
+                                _ => shaped.glyphs.iter().position(|g| g.at == *p).map(|i| i as u32),
+                            };
+                            let mut found: Vec<u32> = places.iter().filter(|p| **p > 0).filter_map(find).collect();
+                            found.sort_unstable();
+                            within = Some(found).filter(|f| !f.is_empty()).map(Into::into);
                         }
                         for g in &mut shaped.glyphs {
                             g.at = origin.get(g.at as usize).copied().unwrap_or(0);
@@ -606,6 +674,8 @@ impl Layouter<'_> {
                             visible,
                             loose: loose.filter(|_| at == end && !breakable),
                             over: 0.0,
+                            after: false,
+                            within,
                             kind: Kind::Text(c, Rc::new(shaped)),
                         });
                     }
@@ -649,22 +719,22 @@ impl Layouter<'_> {
     }
 
     /// The distance between tab stops.
-    fn tab_stop(&mut self, s: &ComputedStyle) -> f32 {
-        let (n, is_length) = s.text.tab_size;
+    fn tab_stop(&mut self, s: &ComputedStyle, (n, is_length): (f32, bool)) -> f32 {
         if is_length { n } else { n * self.fonts.shape(" ", &s.text).width }
     }
 
     /// Makes a tab reach to the next stop when it is `x` from where the
     /// content of its block starts.
-    fn size_tab(&mut self, seg: &mut Segment, x: f32) {
+    fn size_tab(&mut self, seg: &mut Segment, x: f32, id: BoxId) {
         let Kind::Text(b, t) = &mut seg.kind else { return };
         let s = &self.tree.get(*b).style;
-        let stop = self.tab_stop(s);
+        let block = &self.tree.get(if self.tree.get(*b).is_marker { *b } else { id }).style;
+        let stop = self.tab_stop(block, s.text.tab_size);
         let mut w = 0.0;
         if stop > 0.0 {
             w = ((x + 0.01) / stop).floor() * stop + stop - x;
             // Stops that are too close are passed over.
-            if w < self.fonts.shape("0", &s.text).width / 2.0 {
+            if w < self.fonts.shape("0", &block.text).width / 2.0 {
                 w += stop;
             }
         }
@@ -752,7 +822,7 @@ impl Layouter<'_> {
             let mut s = s;
             if s.tab {
                 sized = s.clone();
-                self.size_tab(&mut sized, line + hanging);
+                self.size_tab(&mut sized, line + hanging, id);
                 s = &sized;
             }
             if let Kind::Text(b, _) = s.kind {
@@ -873,7 +943,7 @@ impl Layouter<'_> {
             let end = loop {
                 if segs.get(i).is_some_and(|s| s.tab) {
                     let at = band.0 - flow.x + x;
-                    self.size_tab(&mut Rc::make_mut(&mut segs)[i], at);
+                    self.size_tab(&mut Rc::make_mut(&mut segs)[i], at, id);
                 }
                 let Some(s) = segs.get(i) else { break i };
                 match s.kind {
@@ -987,9 +1057,9 @@ impl Layouter<'_> {
                                 if s.text.wrapping() != OverflowWrap::Normal && wraps(s) {
                                     // A glyph fits if the next one starts inside.
                                     let mut n = if to_left {
-                                        t.glyphs.iter().rev().take_while(|g| x + t.width - g.x <= avail).count().min(t.glyphs.len() - 1)
+                                        t.glyphs.iter().rev().take_while(|g| x + t.width - g.x <= avail + crate::SLACK).count().min(t.glyphs.len() - 1)
                                     } else {
-                                        t.glyphs.iter().skip(1).take_while(|g| x + g.x <= avail).count()
+                                        t.glyphs.iter().skip(1).take_while(|g| x + g.x <= avail + crate::SLACK).count()
                                     };
                                     if n == 0 && !content {
                                         n = 1;
@@ -1331,8 +1401,8 @@ impl Layouter<'_> {
         let line = if let Some(i) = apart {
             let s = &line[i];
             let Kind::Text(b, _) = s.kind else { unreachable!("it has text") };
-            let word = Segment { space: 0.0, spaces: 0, ..s.clone() };
-            let spaces = Segment { width: 0.0, level: s.base, kind: Kind::Text(b, Rc::default()), ..*s };
+            let word = Segment { space: 0.0, spaces: 0, after: false, ..s.clone() };
+            let spaces = Segment { width: 0.0, level: s.base, kind: Kind::Text(b, Rc::default()), within: None, ..s.clone() };
             split_line = [&line[..i], &[word, spaces], &line[i + 1..]].concat();
             &split_line[..]
         } else {
@@ -1346,7 +1416,7 @@ impl Layouter<'_> {
         let line = if ends == [false; 2] { line } else {
             let mut l = line.to_vec();
             let shown = |s: &&mut Segment| !matches!(s.kind, Kind::Open(_) | Kind::Close(_) | Kind::Abs(_) | Kind::Float(_));
-            let mut undo = |s: Option<&mut Segment>| {
+            let undo = |s: Option<&mut Segment>| {
                 if let Some(s) = s {
                     s.width += std::mem::take(&mut s.over);
                 }
@@ -1381,6 +1451,17 @@ impl Layouter<'_> {
             _ => false,
         });
         let hangs = |i: usize| last.is_none_or(|l| i >= l);
+        // Where a justified line can have more space.
+        let stiff = |b: BoxId| self.style(b).raw("text-justify").is_some_and(|v| v.iter().any(|t| t.is_ident("none")));
+        let shown = line.iter().rposition(|s| matches!(s.kind, Kind::Atomic(_)) || matches!(s.kind, Kind::Text(..)) && s.width > 0.0).unwrap_or(0);
+        let places: Vec<u32> = line
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match s.kind {
+                Kind::Text(b, _) if (s.spaces > 0 || s.after || s.within.is_some()) && stiff(b) => 0,
+                _ => (if hangs(i) { 0 } else { s.spaces }) + (s.after && i < shown) as u32 + s.places(),
+            })
+            .collect();
         let base = line.first().map_or(style.text.rtl as u8, |s| s.base);
         let rtl = if style.unicode_bidi == UnicodeBidi::Plaintext { base % 2 == 1 } else { style.text.rtl };
         let mut boxes: Vec<(BoxId, Level)> = open.iter().copied().zip(levels[1..].iter().copied()).collect();
@@ -1449,11 +1530,12 @@ impl Layouter<'_> {
                     }
                     if !hangs(i) {
                         used += s.space;
-                        gaps += s.spaces;
                     }
+                    gaps += places[i];
                 }
                 Kind::Atomic(b) => {
                     empty = false;
+                    gaps += places[i];
                     let f = &atoms[&(first_index + i)];
                     used += f.w + self.edges(*b, cw).margin_h();
                     let h = f.h + self.edges(*b, cw).margin_v();
@@ -1578,7 +1660,7 @@ impl Layouter<'_> {
                     hanging += s.space;
                     if !hangs(i) {
                         used -= s.space;
-                        gaps -= s.spaces.min(gaps);
+                        gaps -= places[i].saturating_sub(s.places()).min(gaps);
                     }
                     hung = hung.min(i);
                     if s.width > 0.0 {
@@ -1620,7 +1702,7 @@ impl Layouter<'_> {
         match align {
             TextAlign::Center | TextAlign::BlockCenter => x += unit(free.max(0.0) / 2.0),
             TextAlign::Right | TextAlign::BlockRight => x += free.max(0.0),
-            TextAlign::Justify if gaps > 0 && !style.raw("text-justify").is_some_and(|v| v.iter().any(|t| t.is_ident("none"))) => gap_extra = free.max(0.0) / gaps as f32,
+            TextAlign::Justify if gaps > 0 => gap_extra = free.max(0.0) / gaps as f32,
             TextAlign::End if !rtl => x += free.max(0.0),
             TextAlign::Start | TextAlign::Justify if rtl => x += free.max(0.0),
             _ => {}
@@ -1670,8 +1752,21 @@ impl Layouter<'_> {
                 Kind::Text(b, shaped) => {
                     self.mark_lift = lifts[i];
                     // Preserved spaces at the end of a line hang.
-                    let trailing = if hangs(i) && !s.visible && !preserves_space(self.style(*b)) { 0.0 } else { s.space + if i >= hung || i < tabbed { 0.0 } else { gap_extra * s.spaces as f32 } };
-                    let mut w = s.width + trailing;
+                    let trailing = if hangs(i) && !s.visible && !preserves_space(self.style(*b)) { 0.0 } else { s.space + if i >= hung && s.space > 0.0 || i < tabbed { 0.0 } else { gap_extra * places[i].saturating_sub(s.places()) as f32 } };
+                    let spread;
+                    let shaped = match &s.within {
+                        Some(at) if gap_extra > 0.0 && i >= tabbed && places[i] > 0 => {
+                            let mut t = (**shaped).clone();
+                            for (k, g) in t.glyphs.iter_mut().enumerate() {
+                                g.x += gap_extra * at.iter().filter(|a| **a as usize <= k).count() as f32;
+                            }
+                            t.width += gap_extra * at.len() as f32;
+                            spread = Rc::new(t);
+                            &spread
+                        }
+                        _ => shaped,
+                    };
+                    let mut w = s.width.max(shaped.width.min(s.width + gap_extra * s.places() as f32)) + trailing;
                     if !matches!(line.get(i + 1), Some(Segment { kind: Kind::Text(next, _), .. }) if next == b) {
                         w = unit_up(x + w) - x;
                     }
@@ -1745,7 +1840,7 @@ impl Layouter<'_> {
                     if let Some(mut f) = atoms.remove(&(first_index + i)) {
                         f.x = x + e.margin[LEFT];
                         f.y = v + e.margin[root.over];
-                        x += f.w + e.margin_h();
+                        x += f.w + e.margin_h() + if i < tabbed { 0.0 } else { gap_extra * places[i] as f32 };
                         attach(f, &mut stack, out, cw, ch);
                     }
                 }
@@ -2753,14 +2848,21 @@ fn split(segs: &mut Rc<Vec<Segment>>, i: usize, n: usize) {
     let s = segs[i].clone();
     let Kind::Text(id, t) = &s.kind else { return };
     let n = n.min(t.glyphs.len());
+    let part = |first: bool| match &s.within {
+        Some(w) if s.level % 2 == 0 => {
+            let l: Vec<u32> = if first { w.iter().copied().filter(|&i| (i as usize) < n).collect() } else { w.iter().filter(|&&i| i as usize > n).map(|i| i - n as u32).collect() };
+            Some(l).filter(|l| !l.is_empty()).map(Into::into)
+        }
+        _ => None,
+    };
     if s.level % 2 == 1 {
         // The first ones are on the right.
         let n = t.glyphs.len() - n;
         let at = t.glyphs.get(n).map_or(t.width, |g| g.x);
         let head = ShapedText { glyphs: t.glyphs[n..].iter().map(|g| Glyph { x: g.x - at, ..*g }).collect(), width: t.width - at };
         let tail = ShapedText { glyphs: t.glyphs[..n].to_vec(), width: at };
-        segs[i] = Segment { width: head.width, space: 0.0, spaces: 0, breakable: true, loose: None, hyphen: 0.0, kind: Kind::Text(*id, Rc::new(head)), ..s };
-        segs.insert(i + 1, Segment { width: at, kind: Kind::Text(*id, Rc::new(tail)), ..s });
+        segs[i] = Segment { width: head.width, space: 0.0, spaces: 0, breakable: true, loose: None, hyphen: 0.0, after: false, within: None, kind: Kind::Text(*id, Rc::new(head)), ..s };
+        segs.insert(i + 1, Segment { width: at, within: None, kind: Kind::Text(*id, Rc::new(tail)), ..s });
         return;
     }
     let at = t.glyphs.get(n).map_or(t.width, |g| g.x);
@@ -2769,8 +2871,8 @@ fn split(segs: &mut Rc<Vec<Segment>>, i: usize, n: usize) {
         glyphs: t.glyphs[n..].iter().map(|g| Glyph { x: g.x - at, ..*g }).collect(),
         width: t.width - at,
     };
-    segs[i] = Segment { width: at, space: 0.0, spaces: 0, breakable: true, loose: None, hyphen: 0.0, kind: Kind::Text(*id, Rc::new(head)), ..s };
-    segs.insert(i + 1, Segment { width: tail.width, kind: Kind::Text(*id, Rc::new(tail)), ..s });
+    segs[i] = Segment { width: at, space: 0.0, spaces: 0, breakable: true, loose: None, hyphen: 0.0, after: false, within: part(true), kind: Kind::Text(*id, Rc::new(head)), ..s };
+    segs.insert(i + 1, Segment { width: tail.width, within: part(false), kind: Kind::Text(*id, Rc::new(tail)), ..s });
 }
 
 #[cfg(test)]

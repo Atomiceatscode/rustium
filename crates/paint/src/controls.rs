@@ -218,7 +218,7 @@ impl Painter<'_> {
             return;
         }
         let r = Rect::new(x, y, f.w, f.h);
-        let paint = premultiply(f.style.text.color);
+        let paint = premultiply(f.style.text_fill());
         let ring = |r: &Rect| Path::rounded(r, &[(r.w() / 2.0, r.h() / 2.0); 4]);
         let path = match shape {
             Shape::Disc => ring(&r),

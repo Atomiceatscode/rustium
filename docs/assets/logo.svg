@@ -1,12 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Rustium">
-  <defs>
-    <linearGradient id="r" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#fb923c"/><stop offset=".5" stop-color="#ea580c"/><stop offset="1" stop-color="#9a3412"/>
-    </linearGradient>
-  </defs>
-  <path fill="url(#r)" stroke="url(#r)" stroke-width="12" stroke-linejoin="round" fill-rule="evenodd"
-    d="M64 12 109 38V90L64 116 19 90V38ZM64 30A34 34 0 1 0 64 98 34 34 0 1 0 64 30Z"/>
-  <g fill="none" stroke="#ea580c" stroke-width="4.5">
-    <circle cx="64" cy="64" r="20.5"/><ellipse cx="64" cy="64" rx="8.5" ry="20.5"/><path d="M44 64H84"/>
-  </g>
+  <!-- An R of three pieces of cut paper. -->
+  <path fill="#2b7350" d="M21 13 47 10 50 117 24 119Z"/>
+  <path fill="#5f9e3f" fill-rule="evenodd" d="M52 10C88 5 109 20 109 43 109 65 91 77 54 77ZM68 30 69 57C84 56 91 51 90 42 89 33 82 29 68 30Z"/>
+  <path fill="#b5cf57" d="M55 82 80 80 113 112 86 119Z"/>
 </svg>

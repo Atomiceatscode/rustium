@@ -19,6 +19,8 @@ use std::time::Instant;
 /// A document that is loading or shown.
 pub struct Page {
     inner: Inner,
+    /// When to give back memory next, once the page has loaded.
+    rest: Option<std::time::Instant>,
 }
 
 enum Inner {
@@ -58,7 +60,7 @@ impl Page {
     }
     fn with(load: LoadId, url: &Url, html: &Markup, viewport: Viewport, env: &Env) -> Page {
         let core = Core::new(load, url, html, env.scripting.get(), viewport, env);
-        let mut vm = Box::new(Vm::new());
+        let mut vm = js::new_vm();
         // Threads that run pages have large stacks.
         vm.set_stack_size(100 << 20);
         vm.can_block = false;
@@ -68,14 +70,14 @@ impl Page {
         core.seat = crate::service::arrive(&core, "window", "top-level", None, None);
         vm.host = Some(Box::new(core));
         js::install(&mut vm);
-        Page { inner: Inner::Web(vm) }
+        Page { rest: None, inner: Inner::Web(vm) }
     }
     /// A complete page of the browser's own interface.
     pub fn plain(url: &Url, html: &str, viewport: Viewport, env: &Env) -> Page {
         let mut core = Box::new(Core::new(LoadId(0), url, &Markup::html(html), false, viewport, env));
         while matches!(core.parse(), Some(Step::Script(_))) {}
         core.tasks.clear();
-        Page { inner: Inner::Plain(core) }
+        Page { rest: None, inner: Inner::Plain(core) }
     }
 
     /// A document inside an image, which can neither run scripts nor load
@@ -84,7 +86,7 @@ impl Page {
         let mut core = Box::new(Core::new(LoadId(0), &r.url, &to_markup(r, None), false, viewport, env));
         while matches!(core.parse(), Some(Step::Script(_))) {}
         core.tasks.clear();
-        let mut p = Page { inner: Inner::Plain(core) };
+        let mut p = Page { rest: None, inner: Inner::Plain(core) };
         // Sheets and pictures may ask for more.
         for _ in 0..4 {
             p.update();
@@ -128,6 +130,7 @@ impl Page {
             js::frames::tick(vm);
             vm.release(mark);
             js::reclaim::reclaim(vm);
+            self.rest();
             return;
         }
         let now = self.js.timers.now();
@@ -139,6 +142,30 @@ impl Page {
             self.motion.notes.clear();
             self.motion.events.clear();
         }
+    }
+    /// Gives back what was only needed to load the page, and now and then what
+    /// its scripts are done with.
+    fn rest(&mut self) {
+        use std::time::{Duration, Instant};
+        if !self.is_loaded() {
+            self.rest = None;
+            return;
+        }
+        let now = Instant::now();
+        let due = *self.rest.get_or_insert(now + Duration::from_millis(1200));
+        let Some(vm) = self.vm().filter(|vm| now >= due && !vm.is_running()) else { return };
+        if vm.heap.rest() {
+            let shown = std::env::var_os("RUSTIUM_HEAP").is_some();
+            if shown {
+                eprintln!("before rest: {}", vm.heap.stats());
+            }
+            vm.collect_garbage();
+            js::tidy();
+            if shown {
+                eprintln!("after {:.0} ms: {}", now.elapsed().as_secs_f64() * 1e3, vm.heap.stats());
+            }
+        }
+        self.rest = Some(now + Duration::from_secs(20));
     }
     /// Images move even if nothing is painted, so that pictures of the page
     /// show them at the right time.
@@ -208,7 +235,7 @@ impl Page {
     }
     /// Whether something outside may still have a say, like a worker.
     pub fn is_listening(&self) -> bool {
-        let open = |c: &Core| !c.js.workers.is_empty() || !c.js.sockets.is_empty() || !c.js.carriers.is_empty() || c.calls.is_busy() || c.gpu.is_busy();
+        let open = |c: &Core| c.js.asked || !c.js.workers.is_empty() || !c.js.sockets.is_empty() || !c.js.carriers.is_empty() || c.calls.is_busy() || c.gpu.is_busy();
         open(self) || self.frames().into_iter().any(open)
     }
     /// Whether the `load` event is over.

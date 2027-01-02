@@ -13,6 +13,8 @@ mod shut_in;
 mod ui;
 mod view;
 mod window;
+#[cfg(feature = "heap")]
+mod heap;
 
 use rustium_gate::Gate;
 use rustium_url::Url;
@@ -32,16 +34,29 @@ fn is_plain(layout: &Layout) -> bool {
 }
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if is_plain(&layout) { mi_malloc(layout.size()) } else { mimalloc::MiMalloc.alloc(layout) }
+        let p = if is_plain(&layout) { mi_malloc(layout.size()) } else { mimalloc::MiMalloc.alloc(layout) };
+        #[cfg(feature = "heap")]
+        heap::taken(p, layout.size());
+        p
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if is_plain(&layout) { mi_zalloc(layout.size()) } else { mimalloc::MiMalloc.alloc_zeroed(layout) }
+        let p = if is_plain(&layout) { mi_zalloc(layout.size()) } else { mimalloc::MiMalloc.alloc_zeroed(layout) };
+        #[cfg(feature = "heap")]
+        heap::taken(p, layout.size());
+        p
     }
     unsafe fn dealloc(&self, block: *mut u8, _: Layout) {
+        #[cfg(feature = "heap")]
+        heap::given(block);
         mi_free(block)
     }
     unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        if is_plain(&layout) && (layout.align() <= 8 || size >= 16) { mi_realloc(block, size) } else { mimalloc::MiMalloc.realloc(block, layout, size) }
+        #[cfg(feature = "heap")]
+        heap::given(block);
+        let p = if is_plain(&layout) && (layout.align() <= 8 || size >= 16) { mi_realloc(block, size) } else { mimalloc::MiMalloc.realloc(block, layout, size) };
+        #[cfg(feature = "heap")]
+        heap::taken(p, size);
+        p
     }
 }
 extern "C" {
@@ -54,9 +69,22 @@ extern "C" {
 }
 /// Has threads that use little memory, such as workers, reserve little.
 fn tune_allocator() {
+    const EAGER_COMMIT: std::ffi::c_int = 3;
+    const ARENA_EAGER_COMMIT: std::ffi::c_int = 4;
     const EAGER_COMMIT_DELAY: std::ffi::c_int = 14;
-    // SAFETY: the allocator lets this change at any time.
-    unsafe { mi_option_set(EAGER_COMMIT_DELAY, 4) }
+    const PURGE_DELAY: std::ffi::c_int = 15;
+    const ARENA_PURGE_MULT: std::ffi::c_int = 24;
+    const PAGE_COMMIT_ON_DEMAND: std::ffi::c_int = 40;
+    // SAFETY: the allocator lets these change at any time.
+    unsafe {
+        mi_option_set(EAGER_COMMIT_DELAY, 4);
+        // Memory is only taken from the system once it is needed, and soon given back.
+        mi_option_set(EAGER_COMMIT, 0);
+        mi_option_set(ARENA_EAGER_COMMIT, 0);
+        mi_option_set(PURGE_DELAY, 25);
+        mi_option_set(ARENA_PURGE_MULT, 2);
+        mi_option_set(PAGE_COMMIT_ON_DEMAND, 1);
+    }
     // SAFETY: only looks through what this thread has freed.
     rustium_engine::tidy_with(|| unsafe { mi_collect(true) });
 }
@@ -232,6 +260,8 @@ pub fn parse_location(input: &str) -> Option<Url> {
 
 fn main() -> ExitCode {
     tune_allocator();
+    #[cfg(feature = "heap")]
+    heap::start();
     attach_console();
     let options = match parse_args(std::env::args().skip(1)) {
         Ok(Command::Run(o)) => o,
@@ -271,6 +301,7 @@ fn main() -> ExitCode {
             return done(r);
         }
     }
+    rustium_layout::look_for_fonts();
     rustium_engine::pretend(options.fake_devices, options.fake_consent);
     let result = if options.headless {
         // Layout recurses to the depth of the page.

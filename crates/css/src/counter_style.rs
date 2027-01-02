@@ -42,6 +42,7 @@ enum System {
     Extends(Rc<str>),
     /// The ways to write numbers that rules cannot describe.
     Chinese { digits: &'static str, units: &'static str, informal: bool },
+    Korean { digits: &'static str, units: &'static str },
     Ethiopic,
 }
 
@@ -357,7 +358,6 @@ impl CounterStyle {
             None => match self.system {
                 System::Alphabetic | System::Symbolic | System::Ethiopic => v > 0,
                 System::Additive => v >= 0,
-                System::Chinese { .. } => (-9999..=9999).contains(&v),
                 _ => true,
             },
         }
@@ -413,7 +413,11 @@ impl CounterStyle {
                 (n == 0).then_some(())?;
             }
             System::Chinese { digits, units, informal } => s = chinese(n, digits, units, *informal),
-            System::Ethiopic => s = ethiopic(n),
+            System::Ethiopic => {
+                (n > 0).then_some(())?;
+                s = ethiopic(n);
+            }
+            System::Korean { digits, units } => s = korean(n, digits, units),
             System::Extends(_) => return None,
         }
         s.extend(digits.into_iter().rev());
@@ -443,26 +447,63 @@ fn chinese(n: i64, digits: &str, units: &str, informal: bool) -> String {
     if n == 0 {
         return digits[0].into();
     }
-    let text = n.to_string();
     let mut s = String::new();
     let mut zero = false;
-    for (i, d) in text.bytes().map(|b| (b - b'0') as usize).enumerate() {
-        let place = text.len() - 1 - i;
-        if d == 0 {
-            zero = true;
+    // Groups of four digits, each with a unit of its own.
+    for group in (0..5u32).rev() {
+        let part = n / 10i64.pow(group * 4) % 10_000;
+        if part == 0 {
+            zero |= !s.is_empty();
             continue;
         }
-        if std::mem::take(&mut zero) {
-            s.push(digits[0]);
+        for place in (0..4u32).rev() {
+            let d = (part / 10i64.pow(place) % 10) as usize;
+            if d == 0 {
+                zero |= !s.is_empty();
+                continue;
+            }
+            if std::mem::take(&mut zero) {
+                s.push(digits[0]);
+            }
+            if !(informal && place == 1 && d == 1 && part < 20) {
+                s.push(digits[d]);
+            }
+            if place > 0 {
+                s.push(units[place as usize - 1]);
+            }
         }
-        if !(informal && place == 1 && d == 1 && text.len() == 2) {
-            s.push(digits[d]);
+        if group > 0 {
+            s.push(units[group as usize + 2]);
         }
-        if place > 0 {
-            s.push(units[place - 1]);
-        }
+        // Zeros at its end are of no interest to the next one.
+        zero = false;
     }
     s
+}
+
+fn korean(n: i64, digits: &str, units: &str) -> String {
+    let digits: Vec<char> = digits.chars().collect();
+    let units: Vec<char> = units.chars().collect();
+    if n == 0 {
+        return digits[0].into();
+    }
+    let mut parts = Vec::new();
+    for group in (0..5u32).rev() {
+        let part = n / 10i64.pow(group * 4) % 10_000;
+        let mut s = String::new();
+        for place in (0..4u32).rev() {
+            let d = (part / 10i64.pow(place) % 10) as usize;
+            if d > 0 {
+                s.push(digits[d]);
+                s.extend(place.checked_sub(1).map(|p| units[p as usize]));
+            }
+        }
+        if part > 0 {
+            s.extend((group > 0).then(|| units[group as usize + 2]));
+            parts.push(s);
+        }
+    }
+    parts.join(" ")
 }
 
 fn ethiopic(n: i64) -> String {
@@ -503,7 +544,13 @@ const DIGITS: [(&str, u32); 18] = [
     ("telugu", 0xc66), ("thai", 0xe50), ("tibetan", 0xf20),
 ];
 /// Styles that go through a list of characters.
-const LISTS: [(&str, &str, &str, &str); 18] = [
+const LISTS: [(&str, &str, &str, &str); 24] = [
+    ("hangul", "alphabetic", "가나다라마바사아자차카타파하", ". "),
+    ("hangul-consonant", "alphabetic", "ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ", ". "),
+    ("ethiopic-halehame", "alphabetic", "ሀለሐመሠረሰቀበተኀነአከወዐዘየደገጠጰጸፀፈፐ", "፦"),
+    ("ethiopic-halehame-am", "alphabetic", "ሀለሐመሠረሰሸቀበተቸኀነኘአከኸወዐዘዠየደጀገጠጨጰጸፀፈፐ", "፦"),
+    ("ethiopic-halehame-ti-er", "alphabetic", "ሀለሐመረሰሸቀቐበተቸነኘአከኸወዐዘዠየደጀገጠጨጰጸፈፐ", "፦"),
+    ("ethiopic-halehame-ti-et", "alphabetic", "ሀለሐመሠረሰሸቀቐበተቸኀነኘአከኸወዐዘዠየደጀገጠጨጰጸፀፈፐ", "፦"),
     ("decimal", "numeric", "0123456789", ". "),
     ("lower-alpha", "alphabetic", "abcdefghijklmnopqrstuvwxyz", ". "),
     ("lower-latin", "alphabetic", "abcdefghijklmnopqrstuvwxyz", ". "),
@@ -530,16 +577,16 @@ type WithUnits = (&'static str, &'static str, &'static str, bool, &'static str, 
 const UNITS: [WithUnits; 5] = [
     ("japanese-informal", "〇一二三四五六七八九", "十百千", false, "、", "マイナス"),
     ("japanese-formal", "零壱弐参四伍六七八九", "拾百阡", true, "、", "マイナス"),
-    ("korean-hangul-formal", "영일이삼사오육칠팔구", "십백천", true, ", ", "마이너스  "),
+    ("korean-hangul-formal", "영일이삼사오육칠팔구", "십백천만억조", true, ", ", "마이너스  "),
     ("korean-hanja-informal", "零一二三四五六七八九", "十百千", false, ", ", "마이너스  "),
-    ("korean-hanja-formal", "零壹貳參四五六七八九", "拾百仟", true, ", ", "마이너스  "),
+    ("korean-hanja-formal", "零壹貳參四五六七八九", "拾百仟萬億兆", true, ", ", "마이너스  "),
 ];
 const CHINESE: [(&str, &str, &str, bool, &str); 5] = [
-    ("simp-chinese-informal", "零一二三四五六七八九", "十百千", true, "负"),
-    ("simp-chinese-formal", "零壹贰叁肆伍陆柒捌玖", "拾佰仟", false, "负"),
-    ("trad-chinese-informal", "零一二三四五六七八九", "十百千", true, "負"),
-    ("trad-chinese-formal", "零壹貳參肆伍陸柒捌玖", "拾佰仟", false, "負"),
-    ("cjk-ideographic", "零一二三四五六七八九", "十百千", true, "負"),
+    ("simp-chinese-informal", "零一二三四五六七八九", "十百千万亿兆", true, "负"),
+    ("simp-chinese-formal", "零壹贰叁肆伍陆柒捌玖", "拾佰仟万亿兆", false, "负"),
+    ("trad-chinese-informal", "零一二三四五六七八九", "十百千萬億兆", true, "負"),
+    ("trad-chinese-formal", "零壹貳參肆伍陸柒捌玖", "拾佰仟萬億兆", false, "負"),
+    ("cjk-ideographic", "零一二三四五六七八九", "十百千萬億兆", true, "負"),
 ];
 const ROMAN: [(i64, &str); 13] = [
     (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"),
@@ -603,6 +650,12 @@ fn predefined() -> HashMap<&'static str, Rc<CounterStyle>> {
         out
     };
     for (name, digits, units, all, suffix, minus) in UNITS {
+        if units.chars().count() > 3 {
+            let (suffix, negative) = (Some(suffix.into()), Some((minus.into(), "".into())));
+            let system = Some(System::Korean { digits, units });
+            add(name, Descriptors { system, suffix, negative, fallback: cjk(), ..Default::default() });
+            continue;
+        }
         let (digits, units) = (each(digits), each(units));
         let mut additive = Vec::new();
         for w in weights(1000) {

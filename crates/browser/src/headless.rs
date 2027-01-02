@@ -35,6 +35,7 @@ pub fn run(o: &Options) -> Result<(), String> {
             let load = LoadId(last);
             request.headers.push(("Accept".into(), crate::view::ACCEPT.into()));
             env.fetcher.send(Job { load, kind: Kind::Document, url: url.clone(), request, initiator: None });
+            rustium_engine::prepare();
             let reply = loop {
                 let r = wait(&rx, deadline).ok_or("timed out waiting for the page")?;
                 if r.load == load {

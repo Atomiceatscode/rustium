@@ -4,17 +4,17 @@
 
 # Rustium
 
-**A web browser and engine written from scratch in Rust.**
+**A web browser and browser engine written from scratch in Rust.**
 
 Its own HTML parser, CSS engine, layout, painter and JavaScript engine.<br>
 No Chromium, no WebKit, no Gecko, no V8.
 
-<img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-d9480f">
-<img alt="Written in Rust" src="https://img.shields.io/badge/rust-stable-d9480f?logo=rust">
-<img alt="Platform: Windows" src="https://img.shields.io/badge/platform-windows-59636e">
-<a href="docs/CONFORMANCE.md"><img alt="test262 language tests: 99.6%" src="https://img.shields.io/badge/test262_language-99.6%25-2f9e44"></a>
-<a href="docs/CONFORMANCE.md"><img alt="DOM tests: 99.2%" src="https://img.shields.io/badge/WPT_dom-99.2%25-2f9e44"></a>
-<a href="LICENSE"><img alt="Licence: BSD-3-Clause" src="https://img.shields.io/badge/licence-BSD--3--Clause-1f6feb"></a>
+<img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-5f9e3f">
+<img alt="Written in Rust" src="https://img.shields.io/badge/rust-stable-2b7350?logo=rust">
+<img alt="Platform: Windows" src="https://img.shields.io/badge/platform-windows-2b7350">
+<a href="docs/CONFORMANCE.md"><img alt="test262 language tests: 99.6%" src="https://img.shields.io/badge/test262_language-99.6%25-5f9e3f"></a>
+<a href="docs/CONFORMANCE.md"><img alt="DOM tests: 99.2%" src="https://img.shields.io/badge/WPT_dom-99.2%25-5f9e3f"></a>
+<a href="LICENSE"><img alt="Licence: BSD-3-Clause" src="https://img.shields.io/badge/licence-BSD--3--Clause-2b7350"></a>
 
 [Quick start](#quick-start) ·
 [What works](#what-works) ·
@@ -25,15 +25,15 @@ No Chromium, no WebKit, no Gecko, no V8.
 
 <br>
 
-<img src="docs/assets/demo.png" width="860" alt="The Rustium window showing a demo page: a Mandelbrot set drawn by four web workers, with animated CSS and SVG beside it">
+<img src="docs/assets/demo.png" width="860" alt="A demo page drawn by Rustium: a Mandelbrot set made by four web workers, with text and animated CSS around it">
 
-<sub>Rustium showing <a href="examples/demo.html"><code>examples/demo.html</code></a>: web workers, canvas, CSS grid, CSS and SVG animations.</sub>
+<sub>Rustium showing <a href="examples/demo.html"><code>examples/demo.html</code></a>: web workers, canvas, CSS grid, SVG and animations.</sub>
 
 </div>
 
 ## About
 
-Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 263,000 lines so far.
+Rustium is a browser engine in Rust that aims to do what Chromium does, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 264,000 lines so far.
 
 It is a young project. It opens and runs many real websites, and it is measured against the same public test suites as every other browser. It is not a finished browser.
 
@@ -124,6 +124,30 @@ The [roadmap](docs/ROADMAP.md) says what comes next.
 
 The numbers come from [web-platform-tests](https://github.com/web-platform-tests/wpt), [test262](https://github.com/tc39/test262) and [html5lib-tests](https://github.com/html5lib/html5lib-tests). [All results](docs/CONFORMANCE.md) lists every area and explains what is counted and what is left out. Only some areas include picture comparison tests so far.
 
+<!-- ahead: written by tools/comparison.py -->
+
+## Where Rustium is ahead
+
+Measured against [Blood Browser](https://github.com/context-dot-dev/blood-browser), another browser engine written from scratch. These are the tests Rustium wins:
+
+| | Rustium | Blood Browser |
+| --- | ---: | ---: |
+| Recursive calls | 75 ms | 97 ms |
+| Whole numbers in a loop | 192 ms | 1,052 ms |
+| Fractions in a loop | 37 ms | 436 ms |
+| Typed arrays | 77 ms | 418 ms |
+| Objects | 182 ms | 484 ms |
+| Maps | 256 ms | 344 ms |
+| Text | 78 ms | 103 ms |
+| WebAssembly | 26 ms | 262 ms |
+| Pages drawn correctly (web-platform-tests, css) | 81.5% | 67.2% |
+
+Only Rustium passed these: plays MP4 video, plays WebM video, plays MP3 audio, Web Audio, WebRTC, Video encoding (WebCodecs).
+
+Blood Browser opens pages faster and uses less memory. [All results and how they were measured](docs/COMPARISON.md)
+
+<!-- /ahead -->
+
 ## Architecture
 
 ```mermaid
@@ -145,17 +169,17 @@ flowchart LR
 
 | Crate | Lines | What it does |
 | --- | ---: | --- |
-| [`engine`](crates/engine) | 93,500 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
-| [`js`](crates/js) | 55,200 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
-| [`css`](crates/css) | 30,500 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
-| [`layout`](crates/layout) | 21,300 | Boxes, formatting contexts, line breaking, fonts |
+| [`engine`](crates/engine) | 93,600 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
+| [`js`](crates/js) | 55,400 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
+| [`css`](crates/css) | 30,800 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
+| [`layout`](crates/layout) | 21,700 | Boxes, formatting contexts, line breaking, fonts |
 | [`paint`](crates/paint) | 14,000 | Rasterizer, compositing, canvas 2D, SVG |
 | [`media`](crates/media) | 10,600 | Containers, codecs, cameras, microphones and other devices |
 | [`net`](crates/net) | 10,000 | HTTP/1.1 to HTTP/3, TLS, cookies, caches, WebSocket, WebTransport |
 | [`html`](crates/html) | 6,700 | Tokenizer, tree construction, XML |
 | [`gl`](crates/gl) | 4,900 | WebGL: the shader translator and its state |
 | [`rtc`](crates/rtc) | 4,100 | WebRTC: ICE, DTLS, SCTP, RTP and congestion control |
-| [`browser`](crates/browser) | 3,500 | The window, tabs, headless mode |
+| [`browser`](crates/browser) | 3,700 | The window, tabs, headless mode |
 | [`audio`](crates/audio) | 2,300 | The nodes of Web Audio |
 | [`dom`](crates/dom) | 2,300 | The node tree |
 | [`gpu`](crates/gpu) | 1,700 | WebGPU, on top of wgpu |

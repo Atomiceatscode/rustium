@@ -2,3 +2,8 @@
 # They make rounding, among other things, one instruction rather than a call.
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+# Random numbers start from those of the system. Measuring how the processor
+# jitters as well would take each process 35 ms before its first one.
+[env]
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"

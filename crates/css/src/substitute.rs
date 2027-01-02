@@ -92,6 +92,11 @@ pub(crate) fn braced(t: &[Token]) -> &[Token] {
 }
 
 /// Whether all functions of these kinds have arguments that make sense.
+pub(crate) fn has_loose(value: &[Token]) -> bool {
+    value.iter().any(|t| matches!(t, Token::Semicolon | Token::Delim('!')))
+        && [Token::Semicolon, Token::Delim('!')].iter().any(|b| !pieces(value, b).is_empty())
+}
+
 pub(crate) fn is_sound(value: &[Token]) -> bool {
     let custom = |t: &[Token]| match t {
         [Token::Ident(n)] => n.starts_with("--") && n.len() > 2,
@@ -102,7 +107,8 @@ pub(crate) fn is_sound(value: &[Token]) -> bool {
         let args = &value[i + 1..block_end(value, i).max(i + 1).min(value.len())];
         let (first, rest) = split(args);
         // In custom properties too, braces go around all of a fallback.
-        let fine = rest.is_none_or(|r| fallback(r).is_some() && !(r.first() == Some(&Token::OpenCurly) && r.len() < 2));
+        let loose = |r: &[Token]| [Token::Semicolon, Token::Delim('!')].iter().any(|b| !pieces(r, b).is_empty());
+        let fine = rest.is_none_or(|r| !loose(r) && fallback(r).is_some() && !(r.first() == Some(&Token::OpenCurly) && r.len() < 2));
         match name {
             OWN => {
                 let forbidden = |t: &[Token]| {

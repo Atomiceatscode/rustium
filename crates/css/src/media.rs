@@ -297,7 +297,10 @@ pub fn supports(t: &[Token]) -> bool {
                     value = trim(v);
                 }
             }
-            crate::properties::supports(name, value) || crate::cssom::accepts(&name.to_ascii_lowercase(), value)
+            if &**name == "--" {
+                return true;
+            }
+            !crate::substitute::has_loose(value) && crate::substitute::is_sound(value) && (crate::properties::supports(name, value) || crate::cssom::accepts(&name.to_ascii_lowercase(), value))
         })
     })
     .unwrap_or(false)

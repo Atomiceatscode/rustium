@@ -73,6 +73,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
     const NATIVES: &[M] = &[
         // Asks to open or delete: name, version, whether to delete.
         M::Fn("idbOpen", 3, |vm, _, args| {
+            js(vm).asked = true;
             let (owner, origin) = (address(vm), files::storage(vm));
             let name = key(vm, arg(args, 0));
             let version = match arg(args, 1) {

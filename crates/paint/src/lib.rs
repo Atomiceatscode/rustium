@@ -462,7 +462,20 @@ struct Boxes {
 }
 
 
+/// Draws an image layer of the mask of an SVG element.
+#[allow(clippy::too_many_arguments)]
+fn paint_mask_image(scene: &Scene, to: &mut Canvas, fonts: &mut FontContext, res: &mut Resources, s: &ComputedStyle, layers: &FillLayers, i: usize, boxes: &Boxes, cx: &Context) {
+    let (target, root_context) = (Target::Canvas(to), cx.clone());
+    let mut p = Painter { scene, target, fonts, res, root_context, stencil: false, blends: false, backdrops: false, root_waits: false, astray: HashMap::default(), within: None, whole: false };
+    p.paint_image(s, layers, i, BoxArea::Border, boxes, &Corners::default(), cx);
+}
+
 impl Boxes {
+    /// All of them are the same.
+    fn all(r: Rect) -> Self {
+        Boxes { border: r, padding: r, content: r, beside: [0.0; 4], lost: [0.0; 4], scrolled: None, canvas: None }
+    }
+
     fn new(f: &Fragment, x: f32, y: f32) -> Self {
         let padding = padding_box(f, x, y);
         let mut p = f.padding;
@@ -1437,13 +1450,15 @@ impl<'a> Painter<'a> {
         }
         if let Some([t, right, b, l]) = s.clip_rect() {
             let r = border_box(f, x, y);
-            let far = |v: Option<f32>, d: f32| v.unwrap_or(d);
             let cut = Rect {
-                x0: r.x0 + far(l, -1e6),
-                y0: r.y0 + far(t, -1e6),
-                x1: r.x0 + far(right, 1e6),
-                y1: r.y0 + far(b, 1e6),
+                x0: r.x0 + l.unwrap_or(0.0),
+                y0: r.y0 + t.unwrap_or(0.0),
+                x1: right.map_or(r.x1, |v| r.x0 + v),
+                y1: b.map_or(r.y1, |v| r.y0 + v),
             };
+            if cut.is_empty() {
+                return;
+            }
             cx.clip = cx.clip.intersect(&cut, &[(0.0, 0.0); 4], &cx.m);
             if cx.clip.is_empty() {
                 return;
@@ -1534,14 +1549,13 @@ impl<'a> Painter<'a> {
         let count = s.mask.image.len();
         for i in (0..count).rev() {
             let mut layer = Canvas::layer(area);
-            match s.mask.image[i].shown() {
-                Image::Url(u) if u.contains('#') && !self.res.images.contains_key(&**u) => {
-                    let id = u;
-                    if let Some(l) = self.outside(area, |o| o.mask(id, &boxes.border, &cx.m, area)) {
-                        layer = l;
-                    }
-                }
-                _ => self.nested(&mut layer).paint_image(s, &s.mask, i, BoxArea::Border, boxes, &corners, cx),
+            let element = match s.mask.image[i].shown() {
+                Image::Url(u) if u.contains('#') => self.outside(area, |o| o.mask(u, &boxes.border, &cx.m, area)),
+                _ => None,
+            };
+            match element {
+                Some(l) => layer = l,
+                None => self.nested(&mut layer).paint_image(s, &s.mask, i, BoxArea::Border, boxes, &corners, cx),
             }
             if s.layer_word("mask-mode", i).as_deref() == Some("luminance") {
                 effects::luminance(&mut layer);

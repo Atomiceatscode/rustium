@@ -397,9 +397,17 @@ fields! {
     }
 }
 
+thread_local!(static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+/// Whether an element has ever taken over a property that is not inherited by itself.
+pub(crate) fn asked_parent() -> bool {
+    ASKED.get()
+}
 /// Applies `inherit`, `initial`, `unset` and `revert`. `revert` behaves like
 /// `unset`: rolling back to the UA origin is not implemented.
 fn apply_wide_keyword(s: &mut ComputedStyle, name: &str, kw: &str, ctx: &ApplyContext) -> Option<()> {
+    if kw == "inherit" && ["width", "height", "min-", "max-", "margin", "padding", "inset", "left", "right", "top", "bottom", "inline-size", "block-size", "opacity", "transform", "background", "all"].iter().any(|p| name.starts_with(p)) {
+        ASKED.set(true);
+    }
     if name == "all" {
         let from = match kw {
             "initial" => ComputedStyle::default(),
@@ -465,6 +473,18 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
             said = (v != 0.0).then(|| crate::tokenizer::tokenize(&format!("oblique {}deg", crate::cssom::num(v))));
         }
         s.set_raw(k, said.map(Rc::from));
+    }
+    if done.is_some() && matches!(name, "background-color" | "background" | "all") {
+        // Colours made of `currentcolor` are made again where they are inherited.
+        let own = ctx.parent.raw("background-color").filter(|_| matches!(value, [Token::Ident(k)] if k.eq_ignore_ascii_case("inherit"))).cloned();
+        let mixed = name == "background-color" && value.len() > 3 && value.iter().any(|t| t.is_ident("currentcolor"));
+        if let Some(v) = &own {
+            apply_known(s, "background-color", v, ctx);
+        }
+        let said = own.or_else(|| mixed.then(|| value.into()));
+        if said.is_some() || s.raw("background-color").is_some() {
+            s.set_raw("background-color", said);
+        }
     }
     let mut plain = done.is_some() && matches!(value, [Token::Ident(k)] if k.eq_ignore_ascii_case("inherit"));
     plain = plain || is_known(name);
@@ -1046,6 +1066,9 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
                     (TextAlign::Start, true) | (TextAlign::End, false) => TextAlign::Right,
                     (a, _) => a,
                 },
+                // In headers, where nothing else is wanted for the row.
+                "-rustium-center" if ctx.parent.text.text_align == TextAlign::Start => TextAlign::Center,
+                "-rustium-center" => ctx.parent.text.text_align,
                 k => TextAlign::from_keyword(k)?,
             };
             set!(s.text_mut().text_align, v)
@@ -1195,8 +1218,13 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         "list-style" => {
             let (mut ty, mut place) = (None, None);
             let mut picture = vec![Token::Ident("none".into())];
+            let (mut nones, mut pictured) = (0, false);
             while let Some(t) = c.peek() {
-                if place.is_none() && (t.is_ident("inside") || t.is_ident("outside")) {
+                if t.is_ident("none") {
+                    // It is about whatever else is not given.
+                    nones += 1;
+                    c.bump();
+                } else if place.is_none() && (t.is_ident("inside") || t.is_ident("outside")) {
                     place = Some(t.is_ident("inside"));
                     c.bump();
                 } else if let Some((v, i)) = c.attempt(|c| {
@@ -1205,14 +1233,20 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
                     Some((from[..from.len() - c.rest().len()].to_vec(), i))
                 }) {
                     let _ = i;
+                    if std::mem::replace(&mut pictured, true) {
+                        return None;
+                    }
                     picture = v;
-                } else if ty.is_none() || ty == Some(ListStyle::None) {
+                } else if ty.is_none() {
                     ty = Some(list_style(c)?);
                 } else {
                     return None;
                 }
             }
-            let (ty, inside) = (ty.unwrap_or(ListStyle::Disc), place.unwrap_or(false));
+            if nones + ty.is_some() as i32 + pictured as i32 > 2 {
+                return None;
+            }
+            let (ty, inside) = (ty.unwrap_or(if nones > 0 { ListStyle::None } else { ListStyle::Disc }), place.unwrap_or(false));
             crate::raw::store(s, "list-style-image", &picture, ctx);
             s.text_mut().list_style_type = ty;
             s.text_mut().list_style_inside = inside;
@@ -1235,6 +1269,10 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
                         if let Image::Url(u) = told_image(c)? {
                             out.push(ContentItem::Url(u));
                         }
+                        continue;
+                    }
+                    Token::Function(f) if f.ends_with("-gradient") => {
+                        out.push(ContentItem::Image(told_image(c)?));
                         continue;
                     }
                     Token::Function(f) => {

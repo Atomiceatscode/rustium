@@ -1778,6 +1778,38 @@ impl Stylist {
         fonts: &dyn FontUnits,
         anim: Option<&dyn Animator>,
     ) -> Rc<ComputedStyle> {
+        let Some(visited) = &ctx.visited else {
+            return self.compute_one(doc, n, pseudo, parent, share, root_size, is_root, ctx, fonts, anim);
+        };
+        let link = pseudo.is_none() && doc.element(n).is_some_and(crate::selector::is_link);
+        let inside = if link { visited(doc, n) } else { parent.plain.is_some() };
+        let up = parent.plain.as_ref();
+        let plain = self.compute_one(doc, n, pseudo, up.map_or(parent, |p| p), up.or(share), root_size, is_root, ctx, fonts, anim);
+        if !inside || NONE.with(|none| Rc::ptr_eq(&plain, none)) {
+            return plain;
+        }
+        ctx.within_visited.set(true);
+        let seen = self.compute_one(doc, n, pseudo, parent, share, root_size, is_root, ctx, fonts, None);
+        ctx.within_visited.set(false);
+        Rc::new(ComputedStyle::as_visited(plain, &seen))
+    }
+
+    /// The style of an element, or of its insides if it is a visited link and
+    /// that shall be known.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_one(
+        &self,
+        doc: &Document,
+        n: NodeId,
+        pseudo: Option<PseudoElement>,
+        parent: &ComputedStyle,
+        share: Option<&Rc<ComputedStyle>>,
+        root_size: f32,
+        is_root: bool,
+        ctx: &MatchContext,
+        fonts: &dyn FontUnits,
+        anim: Option<&dyn Animator>,
+    ) -> Rc<ComputedStyle> {
         let mut up_aim: Option<Rc<ComputedStyle>> = None;
         if let Some(a) = anim {
             // Transitions go to what there will be when those of the elements around are over.
@@ -1813,7 +1845,7 @@ impl Stylist {
             all: &self.containers,
             cx: ApplyContext { parent, root_font_size: root_size, viewport, fonts, sibling, is_root: is_root && pseudo.is_none(), element: Some((doc, n)) },
         };
-        let mut matched = if self.is_moving.get() && !self.containers.styled {
+        let mut matched = if self.is_moving.get() && !self.containers.styled && !ctx.within_visited.get() {
             let known = self.moving.borrow().get(&(n, pseudo)).cloned();
             known.unwrap_or_else(|| {
                 let l = self.collect(doc, n, pseudo, ctx, &around);
@@ -1846,15 +1878,20 @@ impl Stylist {
                 if css.contains("attr(") {
                     self.asks_attributes.set(true);
                 }
-                let own = parse_declarations(css);
+                let own = hints::parsed(css.into());
                 // Rules for parts, from around the tree, go before what the
                 // tree says itself.
                 let parted = doc.has_shadow && matched.iter().any(|m| (m.0 .1, m.0 .2) == (u32::MAX, u64::MAX));
-                let (own, usual) = if parted { own.into_iter().partition(|d| d.important) } else { (own, Vec::new()) };
+                let (own, usual): (Rc<[Declaration]>, Vec<_>) = if parted {
+                    let (own, usual): (Vec<_>, Vec<_>) = own.iter().cloned().partition(|d| d.important);
+                    (own.into(), usual)
+                } else {
+                    (own, Vec::new())
+                };
                 if !usual.is_empty() {
                     matched.push(((ORIGIN_AUTHOR, u32::MAX, u64::MAX - 1, 0), usual.into()));
                 }
-                matched.push(((ORIGIN_INLINE, 0, 0, 0), own.into()));
+                matched.push(((ORIGIN_INLINE, 0, 0, 0), own));
             }
         } else if matched.is_empty() || pseudo == Some(PseudoElement::Selection) && !matched.iter().any(|m| m.1.iter().any(colors)) {
             // Without content there is nothing to see.
@@ -1950,8 +1987,10 @@ impl Stylist {
         let mut s = self.inherit(parent);
         if let Some(lang) = e.attr("lang").or_else(|| e.attr("xml:lang")).filter(|_| pseudo.is_none()) {
             let (locale, casing, language) = crate::style::tongue(lang);
-            if locale != s.text.locale || casing != s.text.casing || language != s.text.language {
+            let quotation = crate::style::quotation(lang);
+            if locale != s.text.locale || quotation != s.text.quotation || casing != s.text.casing || language != s.text.language {
                 s.text_mut().language = language;
+                s.text_mut().quotation = quotation;
                 s.text_mut().locale = locale;
                 s.text_mut().casing = casing;
             }

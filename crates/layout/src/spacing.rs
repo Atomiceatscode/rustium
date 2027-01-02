@@ -97,7 +97,7 @@ pub(crate) fn find<'a>(text: &str, styles: impl Iterator<Item = (usize, &'a Text
     let Some(mut style) = styles.next().map(|s| s.1) else { return out };
     let rules = |s: &TextStyle| (spaced(s), !s.raw_value("text-spacing-trim").is_some_and(|v| v.iter().any(|t| t.is_ident("space-all"))));
     let mut rule = rules(style);
-    let mut last: Option<(usize, char, Mark, f32)> = None;
+    let mut last: Option<(usize, char, Mark, f32, bool)> = None;
     for (at, c) in text.char_indices() {
         while let Some((_, s)) = styles.next_if(|s| s.0 <= at) {
             style = s;
@@ -108,9 +108,10 @@ pub(crate) fn find<'a>(text: &str, styles: impl Iterator<Item = (usize, &'a Text
         }
         let ((letters, digits), trims) = rule;
         let size = style.font_size;
+        let upright = style.is_central() && style.text_orientation == TextOrientation::Upright;
         let now = mark(c, style.locale);
-        if let Some((before, p, was, was_size)) = last {
-            if (letters || digits) && !(style.is_central() && style.text_orientation == TextOrientation::Upright) {
+        if let Some((before, p, was, was_size, stood)) = last {
+            if (letters || digits) && !(if script(c) == Script::Ideograph { stood } else { upright }) {
                 let wants = match (script(p), script(c)) {
                     (Script::Ideograph, Script::Letter) | (Script::Letter, Script::Ideograph) => letters,
                     (Script::Ideograph, Script::Digit) | (Script::Digit, Script::Ideograph) => digits,
@@ -129,7 +130,7 @@ pub(crate) fn find<'a>(text: &str, styles: impl Iterator<Item = (usize, &'a Text
                 }
             }
         }
-        last = Some((at, c, now, size));
+        last = Some((at, c, now, size, upright));
     }
     out.sort_by_key(|s| s.at);
     out

@@ -19,7 +19,7 @@ unsafe impl Send for Block {}
 unsafe impl Sync for Block {}
 
 #[cfg(windows)]
-mod sys {
+pub(crate) mod sys {
     use std::ffi::c_void;
     extern "system" {
         fn VirtualAlloc(at: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
@@ -38,7 +38,7 @@ mod sys {
     }
 }
 #[cfg(not(windows))]
-mod sys {
+pub(crate) mod sys {
     use std::alloc::{alloc_zeroed, dealloc, Layout};
     fn layout(n: usize) -> Layout {
         Layout::from_size_align(n, 4096).unwrap_or(Layout::new::<u8>())

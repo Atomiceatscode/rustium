@@ -148,6 +148,13 @@ pub fn compile(f: &Func, unit: &Rc<Unit>, atoms: &mut Atoms, part: Part) -> Resu
     if c.too_big {
         return Err("Function is too large".into());
     }
+    let k = &mut c.code;
+    k.ops.shrink_to_fit();
+    k.nums.shrink_to_fit();
+    k.funcs.shrink_to_fit();
+    k.caches.shrink_to_fit();
+    k.positions.shrink_to_fit();
+    k.regexes.shrink_to_fit();
     Ok(c.code)
 }
 

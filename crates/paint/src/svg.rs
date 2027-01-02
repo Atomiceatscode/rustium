@@ -294,6 +294,9 @@ fn draw_vector(v: &Vector, size: (f32, f32), dark: bool, pixels: &dyn Fn(f32, f3
     for (url, b) in &v.images {
         res.add_image(url, b.clone());
     }
+    if let Some(c) = styles.get(root).and_then(|s| s.background_color).filter(|c| c.a > 0) {
+        canvas.fill_rect(&content, &m, &crate::canvas::premultiply(c), &clip);
+    }
     let mut run = |fonts: Option<&mut FontContext>| draw(&doc, &styles, root, None, &content, &m, &clip, &mut canvas, fonts, Some(&mut res));
     if doc.descendants(root).any(|n| doc.element(n).is_some_and(|e| e.name == "text")) {
         FONTS.with_borrow_mut(|f| run(Some(f.get_or_insert_with(FontContext::new))));
@@ -1027,9 +1030,9 @@ impl<'a> Renderer<'a> {
         if let Some(t) = e.shown_value(" motion") {
             m = m.then(transform(t));
         }
-        if style.is_transformed() {
-            let (w, h) = self.viewport;
-            let mut area = Rect::new(0.0, 0.0, w, h);
+        let attribute = e.seen("transform").filter(|_| style.transform.is_empty());
+        let mut area = Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
+        if style.is_transformed() || attribute.is_some() && style.transform_origin != (rustium_css::Lp::ZERO, rustium_css::Lp::ZERO) {
             let own = |t: &Token| ["fill-box", "content-box", "stroke-box", "border-box"].iter().any(|b| t.is_ident(b));
             if style.raw("transform-box").is_some_and(|v| v.iter().any(own)) {
                 area = self.bounding_box(n, &style, depth).unwrap_or(area);
@@ -1039,6 +1042,8 @@ impl<'a> Renderer<'a> {
                     area = area.inset(by, by, by, by);
                 }
             }
+        }
+        if style.is_transformed() {
             // The depth goes by how the parent is looked at.
             let up = self.doc.parent(n).and_then(|p| self.styles.get(p)).filter(|s| !s.raw.is_empty());
             if let Some(d) = up.and_then(|s| s.perspective()).filter(|_| self.used.is_none()) {
@@ -1058,8 +1063,10 @@ impl<'a> Renderer<'a> {
                 m = m.then(crate::transform_matrix(&style, area));
             }
         }
-        if let Some(t) = e.seen("transform").filter(|_| style.transform.is_empty()) {
-            m = m.then(transform(t));
+        if let Some(t) = attribute {
+            let o = &style.transform_origin;
+            let (x, y) = (area.x0 + o.0.resolve(area.w()), area.y0 + o.1.resolve(area.h()));
+            m = m.then(Matrix::translate(x, y)).then(transform(t)).then(Matrix::translate(-x, -y));
         }
         self.current = n;
         if matches!(self.mode, Mode::Boxes(_)) && self.used.is_none() {

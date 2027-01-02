@@ -4,7 +4,7 @@
 use smallvec::SmallVec;
 use crate::string::Str;
 use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 /// Marks a capture group that took part in no match.
 pub const NONE: usize = usize::MAX;
@@ -251,12 +251,18 @@ pub struct Regex {
     pub groups: usize,
     /// Names with the groups that have them.
     pub names: Vec<(String, Vec<u32>)>,
+    pattern: Str,
+    /// Made when it is first looked for: pages have many that never are.
+    program: OnceCell<Program>,
+    stack: RefCell<Vec<Undo>>,
+}
+/// What is run to find matches.
+struct Program {
     insts: Vec<Inst>,
     sets: Vec<Set>,
     loops: usize,
     /// Code points that a match can start with, if it cannot be empty.
     first: Option<Set>,
-    stack: RefCell<Vec<Undo>>,
 }
 
 struct Parser<'a> {
@@ -1199,6 +1205,7 @@ pub type Caps = SmallVec<[usize; 8]>;
 
 struct Matcher<'a, I: Input + ?Sized> {
     re: &'a Regex,
+    program: &'a Program,
     input: &'a I,
     /// Whether positions step over surrogate pairs.
     pairs: bool,
@@ -1246,7 +1253,7 @@ impl<I: Input + ?Sized> Matcher<'_, I> {
 
     fn run(&mut self, mut pc: usize, mut pos: usize, stack: &mut Vec<Undo>) -> Option<usize> {
         let base = stack.len();
-        let re = self.re;
+        let re = self.program;
         loop {
             let ok = match &re.insts[pc] {
                 Inst::Char { c, back } => match self.step(pos, *back) {
@@ -1480,7 +1487,7 @@ impl<I: Input + ?Sized> Matcher<'_, I> {
             at -= 1;
         }
         loop {
-            if let (Some(first), false) = (&self.re.first, sticky) {
+            if let (Some(first), false) = (&self.program.first, sticky) {
                 // Skip places where no match can start.
                 while at < self.input.len() {
                     match self.step(at, false) {
@@ -1508,9 +1515,47 @@ impl<I: Input + ?Sized> Matcher<'_, I> {
     }
 }
 
+/// Whether a pattern without other mistakes may refer to groups that it does
+/// not have, or be too large because of what it repeats.
+fn may_fail(pattern: &Str) -> bool {
+    let (mut size, mut n, mut before) = (pattern.len(), 0usize, 0);
+    for i in 0..pattern.len() {
+        let c = pattern.at(i);
+        if before == b'\\' as u16 && c == b'k' as u16 {
+            return true;
+        }
+        before = c;
+        match c {
+            48..=57 => n = n.saturating_mul(10).saturating_add(c as usize - 48),
+            _ => {
+                if c == b'}' as u16 || c == b',' as u16 {
+                    size = size.saturating_mul(n.max(1));
+                }
+                n = 0;
+            }
+        }
+    }
+    size > 1_000_000
+}
+
 impl Regex {
     pub fn new(pattern: &Str, flags: &Str) -> Result<Regex, String> {
         let Some(flags) = Flags::parse(flags) else { return err("Invalid flags") };
+        let (mut re, node) = Regex::read(pattern, flags)?;
+        // Some mistakes are only found in what is made of it.
+        if may_fail(pattern) {
+            re.program = Regex::prepare(&node, re.names.clone())?.into();
+        }
+        Ok(re)
+    }
+    fn program(&self) -> &Program {
+        self.program.get_or_init(|| {
+            let made = Regex::read(&self.pattern, self.flags).and_then(|(re, node)| Regex::prepare(&node, re.names));
+            // `new` has found everything that can be wrong.
+            made.unwrap_or_else(|_| Program { insts: vec![Inst::Set { set: 0, back: false }, Inst::Match], sets: vec![Set::new(Ranges::default())], loops: 0, first: None })
+        })
+    }
+    fn read(pattern: &Str, flags: Flags) -> Result<(Regex, Node), String> {
         let unicode = flags.full_unicode();
         let mut src = Vec::with_capacity(pattern.len());
         let mut i = 0;
@@ -1544,36 +1589,33 @@ impl Regex {
                 None => names.push((n, vec![g])),
             }
         }
-        let first = first_set(&node).filter(|f| !f.1).map(|f| Set::new(normalize(f.0)));
         let groups = p.groups as usize + 1;
+        Ok((Regex { flags, groups, names, pattern: pattern.clone(), program: OnceCell::new(), stack: RefCell::default() }, node))
+    }
+    fn prepare(node: &Node, names: Vec<(String, Vec<u32>)>) -> Result<Program, String> {
+        let first = first_set(node).filter(|f| !f.1).map(|f| Set::new(normalize(f.0)));
         let mut c = Compiler { insts: Vec::new(), sets: Vec::new(), loops: 0, names };
-        c.node(&node, false)?;
+        c.node(node, false)?;
         c.emit(Inst::Match);
-        Ok(Regex {
-            flags,
-            groups,
-            names: c.names,
-            insts: c.insts,
-            sets: c.sets,
-            loops: c.loops as usize,
-            first,
-            stack: RefCell::default(),
-        })
+        c.insts.shrink_to_fit();
+        c.sets.shrink_to_fit();
+        Ok(Program { insts: c.insts, sets: c.sets, loops: c.loops as usize, first })
     }
 
     /// Finds a match at or after `from`. Returns the start and end of every
     /// group, or [`NONE`].
     pub fn exec(&self, s: &Str, from: usize, sticky: bool) -> Option<Caps> {
         let caps = Caps::from_elem(NONE, self.groups * 2);
-        let loops = SmallVec::from_elem((0, NONE), self.loops);
+        let program = self.program();
+        let loops = SmallVec::from_elem((0, NONE), program.loops);
         let pairs = self.flags.full_unicode();
         match s {
             Str::Narrow(b) => {
-                let mut m = Matcher { re: self, input: &**b, pairs: false, caps, loops };
+                let mut m = Matcher { re: self, program, input: &**b, pairs: false, caps, loops };
                 m.search(from, sticky).then_some(m.caps)
             }
             Str::Wide(b) => {
-                let mut m = Matcher { re: self, input: &**b, pairs, caps, loops };
+                let mut m = Matcher { re: self, program, input: &**b, pairs, caps, loops };
                 m.search(from, sticky).then_some(m.caps)
             }
         }

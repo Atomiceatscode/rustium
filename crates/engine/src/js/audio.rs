@@ -23,6 +23,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // `audio([what, …])` gives a list too.
         M::Fn("audio", 1, |vm, _, args| {
             let items = to_items(vm, arg(args, 0))?;
+            js(vm).asked = true;
             let out = crate::audio::call(vm, items);
             Ok(from_items(vm, out))
         }),

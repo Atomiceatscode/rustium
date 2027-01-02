@@ -271,7 +271,7 @@ pub(crate) fn style_of(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
     };
     let known = known.filter(|s| pseudo.is_some() || s.display != Display::None || core.doc.element(n).is_some());
     if let Some(s) = known {
-        return Some(s.clone());
+        return Some(s.plain.as_ref().unwrap_or(s).clone());
     }
     let above = if pseudo.is_some() { Some(n) } else { core.doc.flat_parent(n).filter(|&p| core.doc.element(p).is_some()) };
     let parent = above.and_then(|p| style_of(core, p, None)).unwrap_or_default();

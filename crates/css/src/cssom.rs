@@ -2844,6 +2844,7 @@ fn computed_text(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dy
                     ContentItem::NoOpenQuote => "no-open-quote".into(),
                     ContentItem::NoCloseQuote => "no-close-quote".into(),
                     ContentItem::Url(u) => crate::tokenizer::url_text(u),
+                    ContentItem::Image(i) => image(i, s.text.color),
                 })
                 .collect::<Vec<_>>()
                 .join(" ")

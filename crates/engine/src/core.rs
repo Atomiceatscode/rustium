@@ -758,6 +758,7 @@ impl Core {
             p.modern = url.to_string().starts_with("about:srcdoc") || !matches!(&*markup.mime, "" | "text/html");
             Parser::Html(Box::new(p))
         };
+        crate::places::note(url);
         let mut c = Core {
             env: env.clone(),
             url: url.clone(),
@@ -1620,6 +1621,8 @@ impl Core {
             for s in self.styles.get(n).into_iter().chain(PseudoElement::STYLED.into_iter().filter_map(pseudo)) {
                 let mut layers = Vec::new();
                 s.background.image.iter().chain(s.mask.image.iter()).for_each(|i| i.urls(&mut layers));
+                // These are elements of the document, not images.
+                layers.retain(|u| !u.starts_with('#'));
                 let content = s.content.iter().flat_map(|c| c.iter()).filter_map(|i| match i {
                     ContentItem::Url(u) => Some(u),
                     _ => None,
@@ -1659,18 +1662,25 @@ impl Core {
         let outside: Vec<NodeId> = self.doc.externals.values().copied().filter(|&n| n != self.doc.page).collect();
         let outside: Vec<NodeId> = outside.into_iter().flat_map(|r| self.doc.descendants(r)).collect();
         for n in self.styled_now().into_iter().chain(outside) {
-            let Some(e) = self.doc.element(n).filter(|e| e.ns == rustium_dom::Namespace::Svg) else { continue };
+            let Some(e) = self.doc.element(n) else { continue };
+            let is_svg = e.ns == rustium_dom::Namespace::Svg;
+            if !is_svg && self.styles.get(n).is_none_or(|s| s.raw.is_empty() && !s.mask.has_image()) {
+                continue;
+            }
             let mut add = |url: &str| {
                 let base = url.trim().split_once('#').map_or("", |u| u.0);
                 if !base.is_empty() && !self.externals.contains(base) && !found.iter().any(|f| f == base) {
                     found.push(base.to_string());
                 }
             };
-            if matches!(e.name.as_str(), "use" | "textPath" | "linearGradient" | "radialGradient" | "pattern") {
+            if is_svg && matches!(e.name.as_str(), "use" | "textPath" | "linearGradient" | "radialGradient" | "pattern") {
                 rustium_paint::href(e).into_iter().for_each(&mut add);
             }
             let Some(s) = self.styles.get(n) else { continue };
-            for p in [&s.text.fill, &s.text.stroke] {
+            let mut masks = Vec::new();
+            s.mask.image.iter().for_each(|i| i.urls(&mut masks));
+            masks.into_iter().filter(|u| u.contains('#')).for_each(|u| add(u));
+            for p in [&s.text.fill, &s.text.stroke].into_iter().filter(|_| is_svg) {
                 if let SvgPaint::Url(u, _) = p {
                     add(u);
                 }
@@ -2168,7 +2178,19 @@ impl Core {
             log: None,
             carousels: self.carousel.now.clone(),
             part: Default::default(),
+            visited: self.visited(),
+            within_visited: Default::default(),
         }
+    }
+
+    /// Tells links to where the user has been from others.
+    fn visited(&self) -> Option<Rc<dyn Fn(&Document, NodeId) -> bool>> {
+        let (url, base) = (self.url.clone(), std::cell::OnceCell::new());
+        Some(Rc::new(move |doc, n| {
+            let Some(href) = doc.element(n).and_then(rustium_css::selector::link_address) else { return false };
+            let base: &Url = base.get_or_init(|| base_url(doc, &url, &url));
+            base.join(href.trim()).is_ok_and(|u| crate::places::has_been(&u))
+        }))
     }
 
     /// Brings styles and layout up to date.

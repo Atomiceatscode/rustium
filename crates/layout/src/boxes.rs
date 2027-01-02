@@ -75,7 +75,18 @@ pub struct Marker {
     pub content: MarkerContent,
     /// Shown instead once it is there.
     pub image: Option<Rc<str>>,
+    pub gradient: Option<Image>,
     pub style: Rc<ComputedStyle>,
+    /// The style is that of a `::marker` and not of the list item.
+    pub own: bool,
+}
+
+/// Where the image is one of the backgrounds of the box.
+pub(crate) const PAINTED: &str = "about:painted";
+
+/// Makes a gradient the only thing shown by a box.
+pub(crate) fn paint_with(s: &mut ComputedStyle, i: &Image) {
+    s.background = FillLayers { image: [i.clone()].into(), origin: [BoxArea::Content].into(), clip: [BoxArea::Content].into(), ..ComputedStyle::default().background };
 }
 
 /// Form controls whose automatic size does not come from their content.
@@ -356,6 +367,7 @@ impl BoxTree {
         if let Some(n) = bars.editing {
             b.tree.show_all(n);
         }
+        b.tree.nodes.shrink_to_fit();
         Some((b.tree, root))
     }
 }
@@ -662,7 +674,7 @@ impl Builder<'_> {
             }
         }
         let (style, old) = (b.style.clone(), b.marker.clone());
-        if style.text.list_style_inside || ["ol", "ul", "menu", "dir"].iter().any(|t| self.doc.is_html(n, t)) {
+        if style.text.list_style_inside || list_owner(self.doc, n).is_none() || ["ol", "ul", "menu", "dir"].iter().any(|t| self.doc.is_html(n, t)) {
             return false;
         }
         let was = self.counters.get("list-item").and_then(|c| c.last()).map(|c| (c.depth, c.value));
@@ -730,9 +742,14 @@ impl Builder<'_> {
         if !self.doc.scopes.is_empty() {
             self.scoped(n, &mut style);
         }
-        self.count(&style, depth);
+        if style.display != Display::Contents {
+            self.count(&style, depth);
+        }
         let low = self.low;
         self.count_items(n, &style, depth);
+        if style.display != Display::Contents {
+            self.set_counters(&style, depth);
+        }
         self.listed = std::mem::replace(&mut self.low, low);
         if !self.groups.is_empty() {
             self.scroll_marker(n, depth);
@@ -817,6 +834,11 @@ impl Builder<'_> {
             return;
         }
         if let Some(r) = shown_instead(e, &style).or_else(|| replaced(n, e)) {
+            if let (Replaced::Image { url, .. }, Some([ContentItem::Image(i)])) = (&r, style.content.clone().as_deref()) {
+                if &**url == PAINTED {
+                    paint_with(Rc::make_mut(&mut style), i);
+                }
+            }
             if matches!(r, Replaced::Svg { .. }) {
                 let mut kids = Vec::new();
                 self.foreign_objects(n, &mut kids, depth + 1);
@@ -892,6 +914,7 @@ impl Builder<'_> {
                     marker = marker.and_then(|m| self.inside_marker(m, &mut kids));
                 }
             }
+            let alone = marker.is_some() && style.text.list_style_inside;
             if e.is_html("option") {
                 self.pseudo(n, PseudoElement::Checkmark, &mut kids, depth + 1);
             }
@@ -928,6 +951,13 @@ impl Builder<'_> {
             if !asks {
                 self.pseudo(n, PseudoElement::After, &mut kids, depth + 1);
             }
+            // The marker has a line of its own if there is no text to be beside.
+            let first = kids.iter().find(|&&k| !self.is_neutral(k));
+            if alone && first.is_none_or(|&k| !self.is_inline_level(k)) {
+                let mut line = Vec::new();
+                self.text("\u{200b}", &style, None, &mut line);
+                kids.splice(0..0, line);
+            }
             if e.is_html("select") {
                 self.pseudo(n, PseudoElement::PickerIcon, &mut kids, depth + 1);
             }
@@ -961,7 +991,9 @@ impl Builder<'_> {
             l.splice(at..at, own);
             self.groups[i].1 = l;
         }
-        self.leave(depth);
+        if style.display != Display::Contents {
+            self.leave(depth);
+        }
         if let Some((old, quotes, kept)) = kept {
             for (name, values) in old {
                 let l = self.counters.entry(name).or_default();
@@ -1016,6 +1048,9 @@ impl Builder<'_> {
             Display::Inline | Display::Ruby => {
                 kids.retain(|&k| !self.is_column(k));
                 kids = self.wrap_orphan_table_parts(&style, kids);
+                if style.opacity < 1.0 || style.raw("filter").is_some() {
+                    self.fade_floats(&kids, &style);
+                }
                 // Block-level children split the inline: each piece becomes its
                 // own inline box around the blocks (CSS 2 §9.2.1.1).
                 if kids.iter().all(|&k| self.is_inline_level(k) || self.is_neutral(k)) {
@@ -1090,6 +1125,13 @@ impl Builder<'_> {
                 || (self.doc.is_html(n, "select") && !self.doc.is_list_box(n) && !self.doc.looks(n, BASE_SELECT));
         }
         b.marker = marker;
+        if let Some(m) = b.marker.take_if(|_| b.style.text.list_style_inside && b.kind == BoxKind::BlockContainer) {
+            // It goes with the first line.
+            match b.children.iter().copied().find(|&k| self.tree.get(k).node.is_none() && self.tree.get(k).kind == BoxKind::InlineContainer) {
+                Some(k) => self.tree.get_mut(k).marker = Some(m),
+                None => b.marker = Some(m),
+            }
+        }
         let collapse = b.kind == BoxKind::Table && b.style.text.border_collapse;
         let id = self.tree.push(b);
         if let Some(s) = n.and_then(|n| self.styles.pseudo(n, PseudoElement::FirstLetter)).cloned() {
@@ -1105,6 +1147,23 @@ impl Builder<'_> {
             self.tree.collapsing.push(id);
         }
         out.push(id);
+    }
+
+    /// Floats are not inside of the inline boxes that they come from, but look
+    /// as if they were.
+    fn fade_floats(&mut self, kids: &[BoxId], around: &ComputedStyle) {
+        for &k in kids {
+            if self.tree.get(k).kind == BoxKind::Inline {
+                let inner = self.tree.get(k).children.clone();
+                self.fade_floats(&inner, around);
+            } else if self.tree.get(k).style.is_floating() {
+                let s = Rc::make_mut(&mut self.tree.get_mut(k).style);
+                s.opacity *= around.opacity;
+                if let Some(f) = around.raw("filter").filter(|_| s.raw("filter").is_none()) {
+                    s.set_raw("filter", Some(f.clone()));
+                }
+            }
+        }
     }
 
     /// Gives the first letter in a box a box of its own, with the punctuation
@@ -1139,7 +1198,7 @@ impl Builder<'_> {
             let up = |n: &NodeId| self.doc.flat_parent(*n);
             let lang = std::iter::successors(n, up).find_map(|n| self.doc.attr(n, "lang"));
             let dutch = lang.is_some_and(|l| l.split('-').next().is_some_and(|l| l.eq_ignore_ascii_case("nl")));
-            let Some((r, whole)) = letter_in(&t, dutch) else {
+            let Some((r, _)) = letter_in(&t, dutch) else {
                 if t.chars().all(is_collapsible) && !preserves_space(&text_style) {
                     continue;
                 }
@@ -1153,6 +1212,11 @@ impl Builder<'_> {
                 let s = Rc::make_mut(&mut own);
                 s.float = if self.tree.get(block).style.text.rtl { Float::Right } else { Float::Left };
                 s.display = Display::Block;
+            }
+            // Generated text has a colour of its own.
+            let around = self.tree.get(block).style.text.color;
+            if n.is_none() && own.text.color == around && text_style.text.color != around {
+                Rc::make_mut(&mut own).text_mut().color = text_style.text.color;
             }
             let style = &own;
             self.text(&t[r.clone()], style, n, &mut inner);
@@ -1168,9 +1232,6 @@ impl Builder<'_> {
                 new.push(self.tree.push(rest));
             }
             self.tree.get_mut(id).children.splice(i..=i, new);
-            if !whole {
-                continue;
-            }
             return true;
         }
         false
@@ -1462,10 +1523,14 @@ impl Builder<'_> {
         for (name, v) in s.counter_reset.iter() {
             self.reset_counter(name.clone(), *v, depth);
         }
-        for (list, add) in [(&s.counter_increment, true), (&s.counter_set, false)] {
-            for (name, v) in list.iter() {
-                self.change_counter(name.clone(), *v, add, depth);
-            }
+        for (name, v) in s.counter_increment.iter() {
+            self.change_counter(name.clone(), *v, true, depth);
+        }
+    }
+    /// What comes last, after items have counted themselves.
+    fn set_counters(&mut self, s: &ComputedStyle, depth: usize) {
+        for (name, v) in s.counter_set.iter() {
+            self.change_counter(name.clone(), *v, false, depth);
         }
     }
 
@@ -1487,10 +1552,17 @@ impl Builder<'_> {
             if !style.counter_increment.iter().any(|c| &*c.0 == "list-item") {
                 self.change_counter("list-item".into(), 1, true, depth);
             }
-            marker = self.marker(None, &style);
+            self.set_counters(&style, depth);
+            let mut own = ComputedStyle::inherit_from(&style);
+            own.unicode_bidi = UnicodeBidi::Isolate;
+            own.text_mut().text_transform = Default::default();
+            own.text_mut().text_indent = Default::default();
+            marker = self.marker(None, &Rc::new(own));
             if style.text.list_style_inside {
                 marker = marker.and_then(|m| self.inside_marker(m, &mut kids));
             }
+        } else {
+            self.set_counters(&style, depth);
         }
         let mut text = String::new();
         for item in style.content.clone().iter().flat_map(|c| c.iter()) {
@@ -1499,6 +1571,13 @@ impl Builder<'_> {
                 let image = Replaced::Image { url: u.clone(), alt: "".into() };
                 let s = Rc::new(ComputedStyle::inherit_from(&style));
                 kids.push(self.tree.push(node(BoxKind::Replaced(image), s, None, Vec::new())));
+            } else if let ContentItem::Image(i) = item {
+                self.text(&std::mem::take(&mut text), &style, None, &mut kids);
+                let mut s = ComputedStyle::inherit_from(&style);
+                (s.width, s.height) = (Size::Lp(Lp::pct(1.0)), Size::Lp(Lp::pct(1.0)));
+                paint_with(&mut s, i);
+                let image = Replaced::Image { url: PAINTED.into(), alt: "".into() };
+                kids.push(self.tree.push(node(BoxKind::Replaced(image), Rc::new(s), None, Vec::new())));
             } else {
                 self.content_text(item, &style, &mut text);
             }
@@ -1537,7 +1616,7 @@ impl Builder<'_> {
             }
             ContentItem::NoOpenQuote => (self.low, self.quote_depth) = (0, self.quote_depth + 1),
             ContentItem::NoCloseQuote => (self.low, self.quote_depth) = (0, self.quote_depth.saturating_sub(1)),
-            ContentItem::Url(_) => {}
+            ContentItem::Url(_) | ContentItem::Image(_) => {}
         }
     }
 
@@ -1547,20 +1626,33 @@ impl Builder<'_> {
         let rest = self.marker_boxes(m, kids);
         for &k in &kids[first..] {
             self.tree.get_mut(k).is_marker = true;
+            for t in self.tree.get(k).children.clone() {
+                self.tree.get_mut(t).is_marker = true;
+            }
         }
         rest
     }
     fn marker_boxes(&mut self, m: Rc<Marker>, kids: &mut Vec<BoxId>) -> Option<Rc<Marker>> {
         let mut s = ComputedStyle::inherit_from(&m.style);
         s.display = Display::Inline;
-        if let Some(u) = &m.image {
-            s.margin[1] = rustium_css::Size::Lp(rustium_css::Lp::px(7.0));
+        if let Some(i) = &m.gradient {
+            paint_with(&mut s, i);
+        }
+        let painted = m.gradient.as_ref().map(|_| PAINTED.into());
+        if let Some(u) = m.image.as_ref().or(painted.as_ref()) {
+            if !m.style.has_content() {
+                s.margin[1] = rustium_css::Size::Lp(rustium_css::Lp::px(7.0));
+            }
             let image = Replaced::Image { url: u.clone(), alt: "".into() };
             kids.push(self.tree.push(node(BoxKind::Replaced(image), Rc::new(s), None, Vec::new())));
             return None;
         }
         let MarkerContent::Text(t) = &m.content else { return Some(m) };
-        s.text_mut().white_space = WhiteSpace::Pre;
+        // Its spaces stay, but it wraps like the text after it.
+        let wraps = !matches!(s.text.white_space, WhiteSpace::Pre | WhiteSpace::Nowrap);
+        s.text_mut().white_space = if wraps { WhiteSpace::PreWrap } else { WhiteSpace::Pre };
+        s.text_mut().text_transform = Default::default();
+        s.unicode_bidi = if m.own { m.style.unicode_bidi } else { UnicodeBidi::Isolate };
         let s = Rc::new(s);
         let mut text = Vec::new();
         self.text(t, &s, None, &mut text);
@@ -1569,20 +1661,31 @@ impl Builder<'_> {
     }
 
     fn marker(&mut self, n: Option<NodeId>, style: &Rc<ComputedStyle>) -> Option<Rc<Marker>> {
-        let style = n.and_then(|n| self.styles.pseudo(n, PseudoElement::Marker)).unwrap_or(style).clone();
+        let own = n.and_then(|n| self.styles.pseudo(n, PseudoElement::Marker));
+        let changes = own.is_some();
+        let style = own.unwrap_or(style).clone();
         if style.content.is_some() && !style.has_content() {
             return None;
         }
+        let own_image = match style.content.as_deref() {
+            Some([ContentItem::Url(u)]) => Some(u.clone()),
+            _ => None,
+        };
         let own_text = style.content.clone().map(|c| {
             let mut t = String::new();
             c.iter().for_each(|i| self.content_text(i, &style, &mut t));
             t
         });
-        let image = style.list_image().filter(|_| own_text.is_none());
+        let gradient = match style.content.as_deref() {
+            Some([ContentItem::Image(i)]) => Some(i.clone()),
+            Some(_) => None,
+            None => style.list_gradient(),
+        };
+        let image = own_image.or_else(|| style.list_image().filter(|_| own_text.is_none()));
         let shape = |s| MarkerContent::Shape(s);
         let content = match (own_text, &style.text.list_style_type) {
             (Some(t), _) => MarkerContent::Text(t.into()),
-            (_, ListStyle::None) if image.is_none() => return None,
+            (_, ListStyle::None) if image.is_none() && gradient.is_none() => return None,
             (_, ListStyle::Disc) => shape(Shape::Disc),
             (_, ListStyle::Circle) => shape(Shape::Circle),
             (_, ListStyle::Square) => shape(Shape::Square),
@@ -1595,7 +1698,11 @@ impl Builder<'_> {
                 MarkerContent::Text(self.styles.counters.marker(ty, value).into())
             }
         };
-        Some(Rc::new(Marker { content, image, style }))
+        let content = match content {
+            MarkerContent::Text(t) if changes => MarkerContent::Text(crate::letters::transform(&t, "", &style.text).into()),
+            c => c,
+        };
+        Some(Rc::new(Marker { content, image, gradient, style, own: changes }))
     }
 
     /// What a list and its items do to the `list-item` counter by
@@ -1605,17 +1712,36 @@ impl Builder<'_> {
         let int = |n, a| self.doc.attr(n, a).and_then(|v: &str| v.trim().parse::<i32>().ok());
         let backwards = |l: NodeId| self.doc.is_html(l, "ol") && self.doc.attr(l, "reversed").is_some();
         let has = |l: &[(Rc<str>, i32)]| l.iter().any(|c| &*c.0 == "list-item");
-        let first = html(n, &["ol", "ul", "menu", "dir"]).then(|| {
+        if s.display == Display::Contents {
+            return;
+        }
+        let lists = ["ol", "ul", "menu"];
+        let boxed = |n: NodeId| self.styles.get(n).is_none_or(|s| s.display != Display::Contents);
+        // Counting starts again inside of these.
+        let apart = |n: NodeId| self.styles.get(n).is_some_and(|s| s.containment().style);
+        let owner = |p: NodeId| std::iter::successors(Some(p), |&n| self.doc.flat_parent(n)).take_while(|&n| n == p || !apart(n)).find(|&n| html(n, &lists) && boxed(n)).filter(|_| !apart(p));
+        let first = html(n, &lists).then(|| {
             let ordered = self.doc.is_html(n, "ol");
             let step = if backwards(n) { -1 } else { 1 };
             // So that the last item is one, or the first with a value fits.
             let items = || {
-                let mut before = 0;
-                for &c in self.doc.children(n).iter().filter(|&&c| self.doc.is_html(c, "li")) {
-                    if let Some(v) = int(c, "value") {
-                        return v.saturating_add(before);
+                let (mut before, mut next) = (0, Some(n));
+                while let Some(c) = next {
+                    let shown = self.styles.get(c).is_some_and(|s| s.display != Display::None);
+                    let list = html(c, &lists) && c != n && boxed(c);
+                    if shown && self.doc.is_html(c, "li") {
+                        if let Some(v) = int(c, "value") {
+                            return v.saturating_add(before);
+                        }
+                        before += 1;
                     }
-                    before += 1;
+                    // Items of lists inside belong to those.
+                    next = self.doc.children(c).first().copied().filter(|_| shown && !list);
+                    let mut at = c;
+                    while next.is_none() && at != n {
+                        next = self.doc.next_sibling(at);
+                        at = self.doc.parent(at).unwrap_or(n);
+                    }
                 }
                 before
             };
@@ -1623,7 +1749,13 @@ impl Builder<'_> {
             start.saturating_sub(step)
         });
         let item = s.is_list_item();
-        let parent = self.doc.parent(n).filter(|_| item);
+        let around = self.doc.flat_parent(n).filter(|_| item);
+        let parent = around.and_then(owner);
+        // Without a list the items of each element are counted by themselves.
+        let lost = parent.is_none() && self.doc.is_html(n, "li") && around.is_some_and(|p| {
+            self.doc.children(p).iter().take_while(|&&c| c != n).all(|&c| !self.doc.is_html(c, "li"))
+        });
+        let first = first.or(lost.then_some(0));
         let step = if parent.is_some_and(backwards) { -1 } else { 1 };
         let value = int(n, "value").filter(|_| self.doc.is_html(n, "li"));
         let name = || Rc::from("list-item");
@@ -1810,7 +1942,9 @@ impl Builder<'_> {
 /// The image that `content` puts in the place of an element.
 fn shown_instead(e: &Element, s: &ComputedStyle) -> Option<Replaced> {
     match s.content.as_deref()? {
-        [ContentItem::Url(u)] if e.ns == Namespace::Html && e.name != "html" => Some(Replaced::Image { url: u.clone(), alt: e.attr("alt").unwrap_or("").into() }),
+        _ if s.display == Display::Contents => None,
+        [ContentItem::Url(u)] if e.ns == Namespace::Html && e.name != "html" => Some(Replaced::Image { url: u.clone(), alt: "".into() }),
+        [ContentItem::Image(_)] if e.ns == Namespace::Html && e.name != "html" => Some(Replaced::Image { url: PAINTED.into(), alt: "".into() }),
         _ => None,
     }
 }
@@ -1948,7 +2082,7 @@ fn quote(s: &ComputedStyle, depth: usize, close: bool) -> Rc<str> {
             Some((a, b)) => if close { b.clone() } else { a.clone() },
             None => "".into(),
         },
-        None => [["\u{201c}", "\u{201d}"], ["\u{2018}", "\u{2019}"]][depth.min(1)][close as usize].into(),
+        None => rustium_css::style::QUOTATIONS[s.text.quotation as usize][depth.min(1) * 2 + close as usize].into(),
     }
 }
 
@@ -1962,5 +2096,10 @@ pub fn preserves_space(s: &ComputedStyle) -> bool {
 
 /// Whether an element is an item that has the number after the one before.
 fn usual_item(doc: &Document, n: NodeId) -> bool {
-    doc.is_html(n, "li") && doc.attr(n, "value").is_none() && doc.parent(n).is_some_and(|p| doc.attr(p, "reversed").is_none())
+    doc.is_html(n, "li") && doc.attr(n, "value").is_none() && doc.parent(n).is_some_and(|p| doc.attr(list_owner(doc, p).unwrap_or(p), "reversed").is_none())
+}
+
+/// The list around an item, whose parent is `n`.
+fn list_owner(doc: &Document, n: NodeId) -> Option<NodeId> {
+    std::iter::successors(Some(n), |&n| doc.parent(n)).find(|&n| ["ol", "ul", "menu"].iter().any(|t| doc.is_html(n, t)))
 }

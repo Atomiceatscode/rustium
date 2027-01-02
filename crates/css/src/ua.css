@@ -62,8 +62,9 @@ small { font-size: smaller; }
 sub { vertical-align: sub; }
 sup { vertical-align: super; }
 sub, sup { line-height: normal; font-size: smaller; }
-:link { color: linktext; text-decoration: underline; cursor: pointer; }
-:link:active { color: activetext; }
+:any-link { color: linktext; text-decoration: underline; cursor: pointer; }
+:visited { color: visitedtext; }
+:any-link:active { color: activetext; }
 *|*:focus-visible { outline: auto 1px -webkit-focus-ring-color; }
 mark { background: mark; color: marktext; }
 abbr[title], acronym[title] { text-decoration: dotted underline; }
@@ -100,7 +101,7 @@ tbody { display: table-row-group; }
 tfoot { display: table-footer-group; }
 tr { display: table-row; }
 td, th { display: table-cell; padding: 1px; }
-th { font-weight: bold; text-align: center; }
+th { font-weight: bold; text-align: -rustium-center; }
 thead, tbody, tfoot, table > tr { vertical-align: middle; }
 tr, td, th { vertical-align: inherit; }
 thead, tbody, tfoot, tr { border-color: inherit; }

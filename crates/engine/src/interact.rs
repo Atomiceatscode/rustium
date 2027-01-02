@@ -300,6 +300,7 @@ impl Core {
         }
         let mut url = url.clone();
         let directive = crate::pointed::take_directive(&mut url);
+        crate::places::note(&url);
         self.url = url;
         self.seek_fragment = directive.is_some() && !self.js.scripts.is_complete();
         self.point_at(directive, known);

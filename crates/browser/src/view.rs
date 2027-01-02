@@ -377,6 +377,7 @@ impl Pages {
         let job = Job { load: LoadId(t.load), kind: Kind::Document, url: t.url.0.clone(), request, initiator: None };
         (tab.incoming, tab.coming, tab.loading) = (None, None, Some(t));
         self.env.fetcher.send(job);
+        rustium_engine::prepare();
     }
 
     /// Makes a page of a document that has arrived.

@@ -209,8 +209,19 @@ impl DerefMut for Kids {
         &mut l.all
     }
 }
+impl Kids {
+    /// Most boxes have one or two in them, for which a list would make room for four.
+    pub fn push(&mut self, f: Fragment) {
+        let l: &mut Vec<Fragment> = self;
+        if l.len() == l.capacity() {
+            l.reserve_exact(1 + l.len() / 2);
+        }
+        l.push(f);
+    }
+}
 impl From<Vec<Fragment>> for Kids {
-    fn from(l: Vec<Fragment>) -> Kids {
+    fn from(mut l: Vec<Fragment>) -> Kids {
+        l.shrink_to_fit();
         Kids((!l.is_empty()).then(|| Rc::new(List { all: l, ..Default::default() })))
     }
 }

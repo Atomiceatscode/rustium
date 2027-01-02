@@ -42,7 +42,7 @@ pub use sticky::{steps, stick};
 pub use grid::UsedTracks;
 pub use matching::{face_distance, Offer, Wish};
 pub use palette::FontNames;
-pub use fonts::{ColorLayer, FaceId, FontContext, FontMetrics, Glyph, PageUnits, ShapedText, WebFont, WebFontSource};
+pub use fonts::{look_for_fonts, ColorLayer, FaceId, FontContext, FontMetrics, Glyph, PageUnits, ShapedText, WebFont, WebFontSource};
 pub use rustybuzz::ttf_parser::OutlineBuilder;
 
 pub use kids::{bit_of, bit_of_style, marks, Kids};
@@ -563,10 +563,18 @@ pub fn layout_document(
     let text = Rc::make_mut(&mut style.text);
     (text.writing_mode, text.rtl) = (course.mode, course.rtl);
     let mut page = Fragment::new(Rc::new(style), None, width, height);
-    let mut frag = l.layout(root, c);
     let e = l.edges(root, width);
-    frag.x = if course.rtl { width - frag.w - e.margin[RIGHT] } else { e.margin[LEFT] };
-    frag.y = e.margin[TOP];
+    let (away, float) = (l.style(root).is_out_of_flow(), l.style(root).float);
+    let mut frag = if away {
+        l.layout_absolute(Pending::at_start(root, width, 0.0, course.rtl), width, height, course.rtl)
+    } else {
+        l.layout(root, if float == Float::None { c } else { Constraint::new(width, Some(height), Width::Shrink(width)) })
+    };
+    if !away {
+        let right = if float == Float::None { course.rtl } else { float == Float::Right };
+        frag.x = if right { width - frag.w - e.margin[RIGHT] } else { e.margin[LEFT] };
+        frag.y = e.margin[TOP];
+    }
     let bottom = frag.y + frag.h + e.margin[BOTTOM];
     if frag.style.position == Position::Relative {
         let (dx, dy) = relative_offset(&frag.style, width, Some(height));
@@ -1024,7 +1032,7 @@ impl<'a> Layouter<'a> {
         if ch.is_none() && nameless && matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer) && !s.display.is_table_part() {
             return cbh;
         }
-        if ch.is_some() || !self.quirks || b.kind != BoxKind::BlockContainer || s.height != Size::Auto || s.aspect_ratio.is_some() {
+        if ch.is_some() || !self.quirks || !matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer) || s.height != Size::Auto || s.aspect_ratio.is_some() {
             return ch;
         }
         if s.display.is_table_part() || s.is_out_of_flow() {
@@ -1784,8 +1792,17 @@ impl<'a> Layouter<'a> {
         }
         let (size, loaded) = match r {
             Replaced::Image { url, .. } => match self.images.get(url) {
+                Some(_) if self.tree.get(id).is_marker && self.is_loose(r) => {
+                    let w = bullet(s.text.font_size * 0.9);
+                    (Some((w, w)), true)
+                }
                 Some(o) if o.swapped && is_plain(s) => (Some((o.size.1, o.size.0)), true),
                 Some(o) => (Some(o.size), true),
+                None if self.tree.get(id).is_marker && &**url == boxes::PAINTED => {
+                    let w = bullet(s.text.font_size * 0.9);
+                    (Some((w, w)), true)
+                }
+                None if &**url == boxes::PAINTED => (Some((0.0, 0.0)), true),
                 None => (None, false),
             },
             // The default object size, for content without a natural one.
@@ -2306,3 +2323,8 @@ fn resolve_gap(g: &Lp, basis: Option<f32>) -> f32 {
 
 #[cfg(test)]
 mod tests;
+
+/// The size of markers that have none by themselves.
+pub(crate) fn bullet(ascent: f32) -> f32 {
+    (ascent.round() / 2.0).floor()
+}

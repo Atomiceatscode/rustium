@@ -1592,6 +1592,18 @@ impl Vm {
         Ok(f)
     }
 
+    /// Compiles such a script ahead of time.
+    pub fn prepare_internal(&mut self, text: &'static str, url: &str) {
+        let mark = self.mark();
+        if let Ok(f) = self.compile_script(Vm::new_source(text, url, 1)) {
+            if let Kind::Closure(c) = &self.heap[f].kind {
+                if let Some(code) = &c.code {
+                    self.internal.insert(text.as_ptr() as usize, (c.func.clone(), c.unit.clone(), code.clone()));
+                }
+            }
+        }
+        self.release(mark);
+    }
     /// Runs a script of the program itself. It is compiled only once, however
     /// many realms run it.
     pub fn run_internal(&mut self, text: &'static str, url: &str) -> Res {

@@ -24,10 +24,10 @@ impl Course {
     pub fn settle(self, a: Align, own: bool) -> Align {
         let flow = |end: bool| if end != self.reversed { Align::End } else { Align::Start };
         match a {
-            Align::Start | Align::FlowStart => flow(false),
-            Align::End | Align::FlowEnd => flow(true),
-            Align::FlexStart => Align::Start,
-            Align::FlexEnd => Align::End,
+            Align::Start => flow(false),
+            Align::End => flow(true),
+            Align::FlexStart | Align::FlowStart => Align::Start,
+            Align::FlexEnd | Align::FlowEnd => Align::End,
             // Without a left side they are the start.
             Align::Left | Align::Right => flow(self.across.is_some_and(|rtl| (a == Align::Right) != rtl)),
             Align::SelfStart | Align::SelfEnd => flow((a == Align::SelfEnd) != self.across.is_some_and(|rtl| rtl != own)),

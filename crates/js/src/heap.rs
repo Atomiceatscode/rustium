@@ -5,6 +5,7 @@
 //! and sweeps. It only runs between instructions, when all values in use are
 //! in registers, in other objects, or in the list of temporary roots.
 
+use crate::roomy::Roomy;
 use crate::shared::Block;
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
@@ -1276,11 +1277,11 @@ pub struct Heap {
     /// Set for a collection of everything that is to find out which are in
     /// use. The embedder must not give their members as roots.
     pub kin: Option<Kin>,
-    pub objs: Vec<Object>,
+    pub objs: Roomy<Object>,
     free_objs: Places,
-    pub(crate) strs: Vec<StrCell>,
+    pub(crate) strs: Roomy<StrCell>,
     free_strs: Places,
-    pub envs: Vec<Env>,
+    pub envs: Roomy<Env>,
     free_envs: Places,
     pub syms: Vec<Symbol>,
     bigs: Vec<Option<Rc<BigInt>>>,
@@ -1360,11 +1361,11 @@ impl Default for Heap {
     fn default() -> Self {
         let mut h = Heap {
             kin: None,
-            objs: Vec::new(),
+            objs: Roomy::default(),
             free_objs: Places::default(),
-            strs: Vec::new(),
+            strs: Roomy::default(),
             free_strs: Places::default(),
-            envs: Vec::new(),
+            envs: Roomy::default(),
             free_envs: Places::default(),
             syms: Vec::new(),
             bigs: Vec::new(),
@@ -1380,7 +1381,7 @@ impl Default for Heap {
             places: Box::new([(0, Default::default()); 2048]),
             watched: ["RUSTIUM_STRESS", "RUSTIUM_WATCH"].iter().any(|n| std::env::var_os(n).is_some()),
             allocated: 0,
-            threshold: 64 << 20,
+            threshold: 24 << 20,
             marks: Marks::default(),
             touched: Vec::new(),
             touched_envs: Vec::new(),
@@ -1455,10 +1456,6 @@ impl Heap {
                 ObjId(i)
             }
             None => {
-                // Doubling a large heap would waste a lot.
-                if self.objs.len() == self.objs.capacity() && self.objs.len() > 1 << 15 {
-                    self.objs.reserve_exact(self.objs.len() / 4);
-                }
                 self.objs.push(Object {
                     shape,
                     extensible: true,
@@ -1739,6 +1736,14 @@ impl Heap {
     pub fn ask_for_collection(&mut self) {
         self.allocated = self.allocated.max(self.threshold + 1);
         self.full = true;
+    }
+    /// Has everything looked at if enough has been made since the last time.
+    pub fn rest(&mut self) -> bool {
+        let due = self.grown + self.allocated > (self.settled / 4).max(4 << 20);
+        if due {
+            self.ask_for_collection();
+        }
+        due
     }
     /// The same if there is about half as much again as after the last time.
     pub fn ask_if_grown(&mut self) {

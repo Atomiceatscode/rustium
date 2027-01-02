@@ -86,7 +86,8 @@ pub struct Scope {
     pub kind: ScopeKind,
     pub strict: bool,
     pub vars: Vec<Var>,
-    index: FastMap<Atom, u32>,
+    /// Where they are, if there are many.
+    index: Option<Box<FastMap<Atom, u32>>>,
     /// A direct `eval` inside can see every variable.
     pub has_eval: bool,
     /// Slot 0 of the environment holds an object that is searched first: that
@@ -99,12 +100,6 @@ pub struct Scope {
     pub env_size: u16,
     /// How many of the first slots start as `undefined`, not uninitialised.
     pub env_undefined: u16,
-    /// Names used here or in closed inner scopes; true if by a closure.
-    refs: FastMap<Atom, bool>,
-    /// `var` names declared in inner blocks, which pass through this scope.
-    hoisted: Vec<Atom>,
-    /// Functions in blocks that sloppy mode may also expose as variables.
-    block_functions: Vec<(Rc<Func>, ScopeId)>,
     simple_catch: bool,
     /// `this` is used directly, not only by arrow functions.
     pub uses_this: bool,
@@ -117,22 +112,22 @@ impl Scope {
             kind,
             strict,
             vars: Vec::new(),
-            index: FastMap::default(),
+            index: None,
             has_eval: false,
             dynamic: false,
             mapped_arguments: false,
             separate_body: false,
             env_size: 0,
             env_undefined: 0,
-            refs: FastMap::default(),
-            hoisted: Vec::new(),
-            block_functions: Vec::new(),
             simple_catch: false,
             uses_this: false,
         }
     }
     pub fn find(&self, name: Atom) -> Option<usize> {
-        self.index.get(&name).map(|&i| i as usize)
+        match &self.index {
+            Some(m) => m.get(&name).map(|&i| i as usize),
+            None => self.vars.iter().position(|v| v.name == name),
+        }
     }
     fn is_var_scope(&self) -> bool {
         use ScopeKind::*;
@@ -191,7 +186,19 @@ impl ScopeTree {
     }
 }
 
+/// What is only noted about a scope while the program is analysed.
+#[derive(Default)]
+struct Work {
+    /// Names used here or in closed inner scopes; true if by a closure.
+    refs: FastMap<Atom, bool>,
+    /// `var` names declared in inner blocks, which pass through this scope.
+    hoisted: Vec<Atom>,
+    /// Functions in blocks that sloppy mode may also expose as variables.
+    block_functions: Vec<(Rc<Func>, ScopeId)>,
+}
+
 struct Analyzer<'a> {
+    work: Vec<Work>,
     /// Not empty if this only numbers scopes.
     known: &'a [Known],
     tree: ScopeTree,
@@ -210,7 +217,7 @@ pub fn analyze(
     atoms: &Atoms,
 ) -> LexResult<ScopeTree> {
     let tree = ScopeTree { scopes: Vec::new(), outer, hoisted_functions: Default::default(), bodies: Vec::new() };
-    let mut an = Analyzer { known: &[], tree, cur: NO_SCOPE, atoms, error: None, first: 0 };
+    let mut an = Analyzer { work: Vec::new(), known: &[], tree, cur: NO_SCOPE, atoms, error: None, first: 0 };
     let s = an.open(kind, program.strict);
     program.scope.set(s);
     program.body_scope.set(s);
@@ -222,6 +229,10 @@ pub fn analyze(
     an.close();
     an.tree.bodies.sort_unstable_by_key(|k| k.start);
     an.tree.bodies.shrink_to_fit();
+    for s in &mut an.tree.scopes {
+        s.vars.shrink_to_fit();
+    }
+    an.tree.scopes.shrink_to_fit();
     match an.error {
         Some(e) => Err(e),
         None => Ok(an.tree),
@@ -231,7 +242,7 @@ pub fn analyze(
 /// Numbers the scopes in a body that was parsed again as they were before.
 pub fn number_scopes(f: &Func, body: &[Stmt], atoms: &Atoms, known: &[Known]) {
     let tree = ScopeTree { scopes: Vec::new(), outer: None, hoisted_functions: Default::default(), bodies: Vec::new() };
-    let mut an = Analyzer { known, tree, cur: NO_SCOPE, atoms, error: None, first: f.body_scope.get() };
+    let mut an = Analyzer { work: Vec::new(), known, tree, cur: NO_SCOPE, atoms, error: None, first: f.body_scope.get() };
     an.open(ScopeKind::Function, f.strict);
     an.statements(body);
 }
@@ -247,6 +258,7 @@ impl Analyzer<'_> {
     fn open(&mut self, kind: ScopeKind, strict: bool) -> ScopeId {
         let id = self.tree.scopes.len() as ScopeId;
         self.tree.scopes.push(Scope::new(self.cur, kind, strict));
+        self.work.push(Work::default());
         self.cur = id;
         id
     }
@@ -262,12 +274,19 @@ impl Analyzer<'_> {
 
     fn add(&mut self, id: ScopeId, name: Atom, kind: Bind) -> &mut Var {
         let s = &mut self.tree.scopes[id as usize];
-        let early = s.refs.contains_key(&name) || s.kind == ScopeKind::Switch;
-        let i = *s.index.entry(name).or_insert_with(|| {
+        let i = s.find(name).unwrap_or_else(|| {
+            let early = self.work[id as usize].refs.contains_key(&name) || s.kind == ScopeKind::Switch;
             s.vars.push(Var { name, kind, captured: false, slot: 0, early });
-            s.vars.len() as u32 - 1
+            let n = s.vars.len();
+            match &mut s.index {
+                Some(m) => drop(m.insert(name, n as u32 - 1)),
+                // Looking through a few is as fast as a table.
+                None if n > 8 => s.index = Some(Box::new(s.vars.iter().enumerate().map(|(i, v)| (v.name, i as u32)).collect())),
+                None => {}
+            }
+            n - 1
         });
-        &mut s.vars[i as usize]
+        &mut s.vars[i]
     }
 
     fn declare(&mut self, name: Atom, kind: Bind, pos: u32) {
@@ -275,10 +294,11 @@ impl Analyzer<'_> {
             return self.declare_var(name, kind, pos);
         }
         let cur = self.cur;
+        let hoisted = self.work[cur as usize].hoisted.contains(&name);
         let s = self.scope();
         let sloppy_twins = |k: Bind| k == Bind::BlockFunction && kind == Bind::BlockFunction && !s.strict;
         let clash = match s.find(name).map(|i| s.vars[i].kind) {
-            Some(Bind::SelfName | Bind::Arguments | Bind::Special) | None => s.hoisted.contains(&name),
+            Some(Bind::SelfName | Bind::Arguments | Bind::Special) | None => hoisted,
             Some(Bind::Param) if kind == Bind::Param => false,
             Some(k) => !sloppy_twins(k),
         };
@@ -328,15 +348,16 @@ impl Analyzer<'_> {
             if blocked {
                 return self.fail(name, pos);
             }
-            if !s.hoisted.contains(&name) {
-                s.hoisted.push(name);
+            let passed = &mut self.work[id as usize].hoisted;
+            if !passed.contains(&name) {
+                passed.push(name);
             }
             id = s.parent;
         }
     }
 
     fn refer(&mut self, name: Atom) {
-        self.scope().refs.entry(name).or_insert(false);
+        self.work[self.cur as usize].refs.entry(name).or_insert(false);
     }
 
     fn assign_slots(&mut self, id: ScopeId) {
@@ -357,8 +378,10 @@ impl Analyzer<'_> {
     /// Resolves the names used in the current scope and leaves it.
     fn close(&mut self) {
         let id = self.cur;
+        let Work { refs, hoisted, .. } = &mut self.work[id as usize];
+        let refs = std::mem::take(refs);
+        *hoisted = Vec::new();
         let s = &mut self.tree.scopes[id as usize];
-        let refs = std::mem::take(&mut s.refs);
         s.uses_this = refs.contains_key(&a::THIS);
         let crosses = s.is_function();
         let parent = s.parent;
@@ -367,7 +390,7 @@ impl Analyzer<'_> {
             if let Some(i) = s.find(name) {
                 s.vars[i].captured |= by_closure;
             } else if parent != NO_SCOPE {
-                let up = self.tree.scopes[parent as usize].refs.entry(name).or_insert(false);
+                let up = self.work[parent as usize].refs.entry(name).or_insert(false);
                 *up |= by_closure || crosses;
             }
         }
@@ -394,7 +417,7 @@ impl Analyzer<'_> {
     fn close_function_body(&mut self) {
         // Sloppy mode exposes functions in blocks as variables, unless that
         // would clash with a declaration in between.
-        for (f, block) in std::mem::take(&mut self.scope().block_functions) {
+        for (f, block) in std::mem::take(&mut self.work[self.cur as usize].block_functions) {
             let Some(name) = f.name else { continue };
             let home = self.cur;
             let mut id = self.tree.scope(block).parent;
@@ -446,9 +469,9 @@ impl Analyzer<'_> {
             // Names that are used although they have no value yet.
             let mut names = Vec::new();
             pats[i..].iter().for_each(|p| pattern_names(p, &mut names));
-            let s = self.scope();
             for (n, _) in names {
-                let used = s.has_eval || s.refs.contains_key(&n);
+                let used = self.scope().has_eval || self.work[self.cur as usize].refs.contains_key(&n);
+                let s = self.scope();
                 if let Some(v) = s.find(n).filter(|_| used) {
                     s.vars[v].early = true;
                 }
@@ -476,8 +499,9 @@ impl Analyzer<'_> {
         }
         if f.self_name {
             let name = f.name.unwrap_or(a::EMPTY);
+            let used = self.work[id as usize].refs.contains_key(&name);
             let s = self.scope();
-            if s.find(name).is_none() && (s.refs.contains_key(&name) || s.has_eval) {
+            if s.find(name).is_none() && (used || s.has_eval) {
                 self.add(id, name, Bind::SelfName);
             }
         }
@@ -496,7 +520,7 @@ impl Analyzer<'_> {
         let has_eval = self.scope().has_eval;
         let derived = f.kind == FuncKind::DerivedConstructor;
         for name in [a::THIS, a::P_NEW_TARGET, a::P_CALLEE] {
-            let used = self.scope().refs.get(&name).copied();
+            let used = self.work[id as usize].refs.get(&name).copied();
             let needed = used == Some(true) || has_eval || (derived && name == a::THIS);
             if needed {
                 let kind = if derived && name == a::THIS { Bind::Let } else { Bind::Special };
@@ -504,8 +528,8 @@ impl Analyzer<'_> {
                 v.early = true;
             }
         }
+        let used = self.work[id as usize].refs.contains_key(&a::ARGUMENTS) || has_eval;
         let s = self.scope();
-        let used = s.refs.contains_key(&a::ARGUMENTS) || has_eval;
         // A body scope of its own can declare the name instead.
         let existing = s.find(a::ARGUMENTS);
         let free = existing.is_none_or(|i| s.vars[i].kind == Bind::Var);
@@ -518,8 +542,7 @@ impl Analyzer<'_> {
     fn program_specials(&mut self) {
         let id = self.cur;
         for name in [a::THIS, a::P_NEW_TARGET, a::P_CALLEE] {
-            let s = self.scope();
-            if s.has_eval || s.refs.get(&name) == Some(&true) {
+            if self.scope().has_eval || self.work[id as usize].refs.get(&name) == Some(&true) {
                 self.add(id, name, Bind::Special);
             }
         }
@@ -574,7 +597,7 @@ impl Analyzer<'_> {
                         while !self.tree.scope(id).is_var_scope() {
                             id = self.tree.scope(id).parent;
                         }
-                        self.tree.scopes[id as usize].block_functions.push((f.clone(), block));
+                        self.work[id as usize].block_functions.push((f.clone(), block));
                     }
                 }
                 self.function(f);

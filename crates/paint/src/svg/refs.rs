@@ -133,10 +133,10 @@ impl Renderer<'_> {
         let Some(bounds) = self.bounding_box(n, s, depth).or(container.then_some(empty)) else { return };
         let clip = self.clipped(s, &bounds, m, &area, depth);
         let filters = s.filters();
-        let mask = mask_reference(s).map(str::to_string);
+        let masked = s.mask.has_image();
         let mode = s.blend_mode();
         let isolated = s.is_effect() && effects::svg_blends(n, self.doc, self.styles);
-        if mask.is_none() && filters.is_empty() && mode.is_none() && !isolated {
+        if !masked && filters.is_empty() && mode.is_none() && !isolated {
             let saved = std::mem::replace(&mut self.clip, clip);
             self.body(n, s, m, depth, s.opacity);
             self.clip = saved;
@@ -151,11 +151,74 @@ impl Renderer<'_> {
         self.onto(&mut layer, Clip::new(wide), Mode::Draw).body(n, s, m, depth, 1.0);
         self.sized = None;
         self.run_filters(&mut layer, &filters, &bounds, m, s);
-        if let Some(mask) = mask.and_then(|id| self.mask(&id, &bounds, m, &wide, depth)) {
+        if let Some(mask) = masked.then(|| self.masks(s, &bounds, m, &wide, depth)).flatten() {
             layer.multiply_alpha(&mask);
         }
         let op = mode.and_then(|m| Operator::from_name(&m)).unwrap_or(Operator::SourceOver);
         effects::place(self.canvas, &layer, s.opacity, op, &clip);
+    }
+
+    /// The layers of a mask put together, or `None` if none of them is there.
+    fn masks(&mut self, s: &ComputedStyle, bounds: &Rect, m: &Matrix, area: &Bounds, depth: usize) -> Option<Canvas> {
+        use rustium_css::style::BoxArea;
+        let count = s.mask.image.len();
+        let by = match s.raw("stroke").is_some_and(|v| !v.iter().any(|t| t.is_ident("none"))) {
+            true => -self.stroke_width(s) / 2.0,
+            false => 0.0,
+        };
+        let (stroke, view) = (bounds.inset(by, by, by, by), Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1));
+        let place = |b: Option<BoxArea>| match b.unwrap_or(BoxArea::Border) {
+            BoxArea::View => view,
+            BoxArea::Fill | BoxArea::Content | BoxArea::Padding => *bounds,
+            _ => stroke,
+        };
+        let mut out: Option<Canvas> = None;
+        for i in (0..count).rev() {
+            let element = match s.mask.image[i].shown() {
+                Image::Url(u) => fragment(u).and_then(|id| self.mask(id, bounds, m, area, depth)),
+                _ => None,
+            };
+            let mut layer = match (element, self.scene, &mut self.fonts, &mut self.res) {
+                (Some(l), ..) => l,
+                (None, Some(scene), Some(fonts), Some(res)) => {
+                    if let Image::Url(u) = s.mask.image[i].shown() {
+                        // References to nothing do not hide it.
+                        if u.starts_with('#') || res.shown(u, crate::is_plain(s)).is_none() {
+                            continue;
+                        }
+                    }
+                    let mut layer = Canvas::layer(area);
+                    let mut layers = s.mask.clone();
+                    let clip = match crate::pick(&layers.clip, i) {
+                        Some(BoxArea::None) => Clip::new(*area),
+                        b => Clip::new(*area).intersect(&place(b), &[(0.0, 0.0); 4], m),
+                    };
+                    let origin = place(crate::pick(&layers.origin, i));
+                    (layers.clip, layers.origin) = ([BoxArea::None].into(), [BoxArea::Border].into());
+                    if !clip.is_empty() {
+                        let boxes = crate::Boxes::all(origin);
+                        crate::paint_mask_image(scene, &mut layer, fonts, res, s, &layers, i, &boxes, &crate::Context { m: *m, clip, lens: None, plane: None });
+                    }
+                    layer
+                }
+                _ => continue,
+            };
+            if s.layer_word("mask-mode", i).as_deref() == Some("luminance") {
+                effects::luminance(&mut layer);
+            }
+            let Some(all) = &mut out else {
+                out = Some(layer);
+                continue;
+            };
+            let op = match s.layer_word("mask-composite", i).as_deref() {
+                Some("subtract") => Operator::SourceOut,
+                Some("intersect") => Operator::SourceIn,
+                Some("exclude") => Operator::Xor,
+                _ => Operator::SourceOver,
+            };
+            crate::composite(all, &layer, op, &Clip::new(*area));
+        }
+        out
     }
 
     /// The clip inside an element with a `clip-path`.

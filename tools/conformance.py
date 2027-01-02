@@ -16,8 +16,8 @@ DATA = json.loads((ROOT / "docs/conformance.json").read_text(encoding="utf-8"))
 START, END = "<!-- table: begin -->", "<!-- table: end -->"
 THEMES = {
     # text, secondary text, lines, bars
-    "light": ("#1f2328", "#59636e", "#d1d9e0", "#d9480f"),
-    "dark": ("#f0f6fc", "#9198a1", "#3d444d", "#f0692b"),
+    "light": ("#1f2328", "#59636e", "#d1d9e0", "#3f8048"),
+    "dark": ("#f0f6fc", "#9198a1", "#3d444d", "#7fb54a"),
 }
 FONT = "system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
 

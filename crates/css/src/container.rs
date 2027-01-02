@@ -87,6 +87,8 @@ pub struct Containment {
     pub layout: bool,
     /// Its contents have their own formatting context.
     pub root: bool,
+    /// Counters and quotes start anew inside.
+    pub style: bool,
 }
 
 impl ComputedStyle {
@@ -148,21 +150,23 @@ impl ComputedStyle {
         }
         let axes = self.container_axes();
         let sized = axes != Axes::default();
-        let mut c = Containment { width: axes.width, height: axes.height, layout: false, root: sized };
+        let mut c = Containment { width: axes.width, height: axes.height, layout: false, root: sized, style: sized };
         for t in self.raw("contain").into_iter().flat_map(|v| v.iter()) {
             let Token::Ident(k) = t else { continue };
             match &*k.to_ascii_lowercase() {
                 "size" => (c.width, c.height) = (true, true),
                 "inline-size" if self.is_vertical() => c.height = true,
                 "inline-size" => c.width = true,
-                "strict" => c = Containment { width: true, height: true, layout: true, root: true },
-                "layout" | "content" => (c.layout, c.root) = (true, true),
+                "strict" => c = Containment { width: true, height: true, layout: true, root: true, style: true },
+                "content" => (c.layout, c.root, c.style) = (true, true, true),
+                "layout" => (c.layout, c.root) = (true, true),
+                "style" => c.style = true,
                 "paint" => c.root = true,
                 _ => {}
             }
         }
         if self.content_visibility() != Skipping::Never {
-            (c.layout, c.root) = (true, true);
+            (c.layout, c.root, c.style) = (true, true, true);
         }
         if self.skipped {
             (c.width, c.height) = (true, true);

@@ -856,15 +856,24 @@ impl Layouter<'_> {
             (lh - m.ascent - m.descent) / 2.0 + m.ascent
         });
         let image = marker.image.as_ref().map(|u| Replaced::Image { url: u.clone(), alt: "".into() });
-        let image = image.and_then(|r| self.natural_size(id, &r).0.map(|size| (r, size)));
+        let small = crate::bullet(self.fonts.metrics(&ms.text).ascent);
+        let image = image.and_then(|r| {
+            let size = self.natural_size(id, &r).0?;
+            Some(if self.is_loose(&r) { (r, (small, small)) } else { (r, size) })
+        });
+        let painted = marker.gradient.as_ref().map(|_| (Replaced::Image { url: crate::boxes::PAINTED.into(), alt: "".into() }, (small, small)));
+        let image = image.or(painted);
         let mut f = match &marker.content {
             _ if image.is_some() => {
                 let (r, (w, h)) = image.expect("just looked");
                 let mut style = ComputedStyle::inherit_from(ms);
                 style.display = Display::Inline;
+                if let Some(i) = &marker.gradient {
+                    crate::boxes::paint_with(&mut style, i);
+                }
                 let mut f = Fragment::new(Rc::new(style), None, w, h);
                 f.of = b.node.map(|n| (n, rustium_css::selector::PseudoElement::Marker));
-                (f.x, f.y) = (-w - 7.0, baseline - h);
+                (f.x, f.y) = (-w - if ms.has_content() { 0.0 } else { 7.0 }, baseline - h);
                 f.kind = FragmentKind::Replaced(r);
                 f
             }
@@ -900,7 +909,8 @@ impl Layouter<'_> {
             c.height = c.height.max(self.line_height(&b.style));
             c.first_baseline = Some(baseline);
         }
-        c.children.push(f);
+        // What is in the item goes over it.
+        c.children.insert(0, f);
     }
 }
 

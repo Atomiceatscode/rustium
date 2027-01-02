@@ -344,10 +344,51 @@ impl Default for FontContext {
     }
 }
 
+/// Looks for the installed fonts on other threads, so that they are known by
+/// the time a page needs them.
+pub fn look_for_fonts() {
+    std::thread::spawn(system_fonts);
+}
+/// What fonts there are. Each file is opened, which takes a while for hundreds.
+fn system_fonts() -> &'static fontdb::Database {
+    static ALL: std::sync::OnceLock<fontdb::Database> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        if !cfg!(windows) {
+            db.load_system_fonts();
+            return db;
+        }
+        let root = std::env::var_os("SYSTEMROOT").unwrap_or_else(|| "C:\\Windows".into());
+        let mut dirs = vec![std::path::Path::new(&root).join("Fonts")];
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            dirs.extend(["Local", "Roaming"].map(|d| std::path::Path::new(&home).join("AppData").join(d).join("Microsoft\\Windows\\Fonts")));
+        }
+        let files: Vec<_> = dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flat_map(|d| d.flatten().map(|e| e.path())).collect();
+        let part = files.len().div_ceil(8).max(1);
+        std::thread::scope(|s| {
+            let read = |files: &[std::path::PathBuf]| {
+                let mut db = fontdb::Database::new();
+                for f in files {
+                    if f.is_dir() {
+                        db.load_fonts_dir(f);
+                    } else if f.extension().is_some_and(|e| ["ttf", "ttc", "otf", "otc"].iter().any(|k| e.eq_ignore_ascii_case(k))) {
+                        let _ = db.load_font_file(f);
+                    }
+                }
+                db
+            };
+            let all: Vec<_> = files.chunks(part).map(|f| s.spawn(move || read(f))).collect();
+            for found in all.into_iter().filter_map(|t| t.join().ok()) {
+                found.faces().for_each(|f| drop(db.push_face_info(f.clone())));
+            }
+        });
+        db
+    })
+}
+
 impl FontContext {
     pub fn new() -> Self {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let mut db = system_fonts().clone();
         for f in rustium_gate::disk::fonts() {
             db.load_font_source(fontdb::Source::Binary(f.clone()));
         }
@@ -1063,7 +1104,7 @@ impl FontContext {
         };
         let mut previous = None;
         // Characters that cannot be seen get none.
-        let unseen = |at: u32| text[at as usize..].starts_with(|c| matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{feff}'));
+        let unseen = |at: u32| text[at as usize..].starts_with(|c| matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'));
         for g in shaped.glyphs.iter().filter(|g| !unseen(g.at)) {
             if let Some(p) = previous.filter(|&p| p != g.at) {
                 extra += gap(p);
