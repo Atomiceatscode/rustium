@@ -129,7 +129,7 @@ impl Painter<'_> {
     fn crossings(&self, l: &Line, top: f32, bottom: f32, t: f32, all: bool, cx: &Context) -> Vec<(f32, f32)> {
         let mut out: Vec<(f32, f32)> = Vec::new();
         let room = t.clamp(1.0, 13.0);
-        for g in &l.run.glyphs {
+        for g in l.run.glyphs.iter() {
             // Ideographs stand on lines without gaps.
             if g.upright.is_some() || !all && self.fonts.is_ideograph(g.face, g.id) {
                 continue;

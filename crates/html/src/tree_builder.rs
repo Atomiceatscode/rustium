@@ -688,10 +688,13 @@ impl TreeBuilder {
     }
 
     fn insert_char(&mut self, c: char) {
+        self.insert_str(c.encode_utf8(&mut [0; 4]));
+    }
+    fn insert_str(&mut self, s: &str) {
         let place = self.appropriate_place(None);
         let Some((parent, before)) = self.land(place) else { return };
         if parent != self.doc.page {
-            self.doc.insert_text(parent, c.encode_utf8(&mut [0; 4]), before);
+            self.doc.insert_text(parent, s, before);
         }
     }
 
@@ -1101,7 +1104,11 @@ impl TreeBuilder {
             Token::Char(c) => {
                 self.reconstruct_formatting();
                 self.insert_char(c);
-                if !is_ws(c) {
+                let more = if self.mode == Mode::InBody { self.tok.plain_run() } else { String::new() };
+                if !more.is_empty() {
+                    self.insert_str(&more);
+                }
+                if !is_ws(c) || !more.chars().all(is_ws) {
                     self.frameset_ok = false;
                 }
                 Done
@@ -1545,6 +1552,10 @@ impl TreeBuilder {
         match token {
             Token::Char(c) => {
                 self.insert_char(c);
+                let more = self.tok.plain_run();
+                if !more.is_empty() {
+                    self.insert_str(&more);
+                }
                 Done
             }
             Token::Eof => {

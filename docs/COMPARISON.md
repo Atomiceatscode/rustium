@@ -2,23 +2,23 @@
 
 Written by `tools/comparison.py`. Every result of `tools/compare.py` is here, won or lost.
 
-Measured in January 2027 on one Windows 10 PC with Rustium 0.1.0 and blood-browser 0.1.14, both without a window. Rustium is ahead in 15, Blood Browser in 6, and 5 are even (the same, or within 10%).
+Measured in January 2027 on one Windows 10 PC with Rustium 0.1.0 and blood-browser 0.1.14, both without a window. Rustium is ahead in 15, Blood Browser in 5, and 6 are even (the same, or within 10%).
 
 ## Speed of scripts and layout
 
 | | Rustium | Blood Browser |
 | --- | ---: | ---: |
-| Recursive calls | **75 ms** | 97 ms |
-| Whole numbers in a loop | **192 ms** | 1,052 ms |
-| Fractions in a loop | **37 ms** | 436 ms |
-| Typed arrays | **77 ms** | 418 ms |
-| Objects | **182 ms** | 484 ms |
-| Sorting | 170 ms | **154 ms** |
-| Maps | **256 ms** | 344 ms |
-| Text | **78 ms** | 103 ms |
-| Making elements | 96 ms | **71 ms** |
-| Layout | 521 ms | **114 ms** |
-| WebAssembly | **26 ms** | 262 ms |
+| Recursive calls | **70 ms** | 99 ms |
+| Whole numbers in a loop | **190 ms** | 1,020 ms |
+| Fractions in a loop | **32 ms** | 423 ms |
+| Typed arrays | **77 ms** | 414 ms |
+| Objects | **177 ms** | 471 ms |
+| Sorting | 176 ms | 160 ms |
+| Maps | **247 ms** | 324 ms |
+| Text | **79 ms** | 103 ms |
+| Making elements | 93 ms | **71 ms** |
+| Layout | 450 ms | **109 ms** |
+| WebAssembly | **26 ms** | 260 ms |
 
 ## Features
 
@@ -40,9 +40,9 @@ Measured in January 2027 on one Windows 10 PC with Rustium 0.1.0 and blood-brows
 
 | | Rustium | Blood Browser |
 | --- | ---: | ---: |
-| Open a small page and print it | 105 ms | **14 ms** |
-| Open a small page and take a picture | 109 ms | **31 ms** |
-| Memory for a long article | 236.9 MB | **57.8 MB** |
+| Open a small page and print it | 102 ms | **14 ms** |
+| Open a small page and take a picture | 105 ms | **31 ms** |
+| Memory for a long article | 104.6 MB | **57.7 MB** |
 
 ## Drawing
 

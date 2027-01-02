@@ -124,7 +124,8 @@ impl Stylist {
         ctx: &MatchContext,
         fonts: &dyn FontUnits,
     ) -> (ComputedStyle, bool) {
-        let mut base = own.clone();
+        // Nobody is told which links were visited.
+        let mut base = own.plain.as_deref().unwrap_or(own).clone();
         let text = Rc::make_mut(&mut base.text);
         text.shadow = outer.map(|o| o.0.text.shadow.clone()).unwrap_or_default();
         let given = self.declared(doc, n, kind, &base, root_size, ctx, fonts);

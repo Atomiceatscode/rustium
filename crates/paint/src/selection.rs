@@ -2,7 +2,7 @@
 
 use crate::{Matrix, Rect};
 use rustium_css::style::WritingMode;
-use rustium_layout::{Glyph, TextRun};
+use rustium_layout::{Glyphs, TextRun};
 
 /// How far into a run a character starts. Characters without a glyph of their
 /// own lie between their neighbours.
@@ -12,19 +12,19 @@ pub fn place_in(run: &TextRun, width: f32, at: u32) -> f32 {
     }
     // Characters start on their right.
     let Some(i) = run.glyphs.iter().position(|g| g.at <= at) else { return width };
-    if run.glyphs[i].at < at {
-        return run.glyphs[i].x;
+    if run.glyphs.at(i).at < at {
+        return run.glyphs.at(i).x;
     }
-    let same = run.glyphs[i..].iter().take_while(|g| g.at == at).count();
+    let same = run.glyphs.iter().skip(i).take_while(|g| g.at == at).count();
     run.glyphs.get(i + same).map_or(width, |g| g.x)
 }
 
-fn place_among(glyphs: &[Glyph], width: f32, at: u32) -> f32 {
+fn place_among(glyphs: &Glyphs, width: f32, at: u32) -> f32 {
     let i = glyphs.iter().rposition(|g| g.at <= at);
     let Some(i) = i else { return 0.0 };
-    let g = &glyphs[i];
+    let g = glyphs.at(i);
     if g.at == at {
-        let first = glyphs[..i].iter().rev().take_while(|h| h.at == at).last().unwrap_or(g);
+        let first = glyphs.iter().take(i).rev().take_while(|h| h.at == at).last().unwrap_or(g);
         return first.x + first.lead;
     }
     let Some(next) = glyphs.get(i + 1).filter(|n| n.at > at) else { return width };
@@ -80,9 +80,9 @@ pub fn part_of(r: &Rect, mode: WritingMode, run: &TextRun, from: u32, to: u32) -
         return None;
     }
     let (a, b) = if run.rtl {
-        let inside = |i: &usize| (from..to).contains(&glyphs[*i].at);
+        let inside = |i: &usize| (from..to).contains(&glyphs.at(*i).at);
         let all: Vec<usize> = (0..glyphs.len()).filter(inside).collect();
-        (glyphs[*all.first()?].x, end(*all.last()?))
+        (glyphs.at(*all.first()?).x, end(*all.last()?))
     } else {
         let a = if from <= first { 0.0 } else { place_among(glyphs, len, from) };
         (a, if to > last { len } else { place_among(glyphs, len, to) })

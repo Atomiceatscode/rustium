@@ -3036,13 +3036,13 @@ impl<'a> Painter<'a> {
         }
         let own = color.unwrap_or_else(|| f.style.text_fill());
         if own.a > 0 {
-            self.draw_glyphs(&t.glyphs, own, color, None, (x, baseline), &place, flat, cx);
+            self.draw_glyphs(t.glyphs.iter(), own, color, None, (x, baseline), &place, flat, cx);
         }
         if let Some((width, c)) = over.map_or_else(|| f.style.text_stroke().map(|s| (s.0, color.unwrap_or(s.1))), |a| a.stroke) {
-            self.draw_glyphs(&t.glyphs, c, color, Some(width), (x, baseline), &place, flat, cx);
+            self.draw_glyphs(t.glyphs.iter(), c, color, Some(width), (x, baseline), &place, flat, cx);
         }
         if let Some(m) = &t.marks {
-            self.draw_glyphs(&m.glyphs, color.unwrap_or(m.color), color, None, (x, baseline), &place, flat, cx);
+            self.draw_glyphs(m.glyphs.iter().copied(), color.unwrap_or(m.color), color, None, (x, baseline), &place, flat, cx);
         }
         for d in &t.decorations {
             self.draw_lines(d, &line, color, true, cx);
@@ -3054,10 +3054,11 @@ impl<'a> Painter<'a> {
 
     /// Draws glyphs, of which those that stand upright go by the box of the run.
     #[allow(clippy::too_many_arguments)]
-    fn draw_glyphs(&mut self, glyphs: &[rustium_layout::Glyph], own: Color, color: Option<Color>, stroke: Option<f32>, (x, baseline): (f32, f32), place: &Rect, flat: &Context, cx: &Context) {
+    fn draw_glyphs(&mut self, glyphs: impl Iterator<Item = rustium_layout::Glyph>, own: Color, color: Option<Color>, stroke: Option<f32>, (x, baseline): (f32, f32), place: &Rect, flat: &Context, cx: &Context) {
         let paint = premultiply(own);
         {
             for g in glyphs {
+                let g = &g;
                 let mut at = (x + g.x, baseline + g.y, cx);
                 if let Some((side, down)) = g.upright {
                     at = ((place.x0 + place.x1) / 2.0 + side, place.y0 + g.x + down, flat);

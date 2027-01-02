@@ -139,6 +139,8 @@ pub struct BoxNode {
     pub(crate) intrinsic: Cell<Option<crate::Intrinsic>>,
     /// The same without a look at its own width properties.
     pub(crate) inner: Cell<Option<crate::Intrinsic>>,
+    /// Its text has been put on lines before.
+    pub(crate) lined: Cell<bool>,
     /// The text in it, ready to be put on lines.
     pub(crate) pieces: std::cell::RefCell<Option<Rc<Vec<crate::inline::Segment>>>>,
     /// The frame that the style is about, once that is settled.
@@ -425,6 +427,7 @@ pub(crate) fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>
         of: None,
         intrinsic: Cell::new(None),
         inner: Cell::new(None),
+        lined: Default::default(),
         pieces: Default::default(),
         frame: Turn::default(),
         order: 0,

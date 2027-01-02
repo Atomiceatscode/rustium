@@ -9,24 +9,24 @@
   {
    "group": "speed",
    "name": "Recursive calls",
-   "rustium": 74.7,
-   "blood": 97.1,
+   "rustium": 70.1,
+   "blood": 98.7,
    "unit": "ms",
    "higher_is_better": false
   },
   {
    "group": "speed",
    "name": "Whole numbers in a loop",
-   "rustium": 192.0,
-   "blood": 1052.0,
+   "rustium": 190.2,
+   "blood": 1020.1,
    "unit": "ms",
    "higher_is_better": false
   },
   {
    "group": "speed",
    "name": "Fractions in a loop",
-   "rustium": 36.8,
-   "blood": 436.4,
+   "rustium": 31.8,
+   "blood": 422.7,
    "unit": "ms",
    "higher_is_better": false
   },
@@ -34,38 +34,38 @@
    "group": "speed",
    "name": "Typed arrays",
    "rustium": 77.2,
-   "blood": 418.0,
+   "blood": 414.5,
    "unit": "ms",
    "higher_is_better": false
   },
   {
    "group": "speed",
    "name": "Objects",
-   "rustium": 181.7,
-   "blood": 483.5,
+   "rustium": 177.3,
+   "blood": 471.0,
    "unit": "ms",
    "higher_is_better": false
   },
   {
    "group": "speed",
    "name": "Sorting",
-   "rustium": 170.3,
-   "blood": 153.5,
+   "rustium": 175.7,
+   "blood": 160.0,
    "unit": "ms",
    "higher_is_better": false
   },
   {
    "group": "speed",
    "name": "Maps",
-   "rustium": 255.5,
-   "blood": 343.5,
+   "rustium": 247.0,
+   "blood": 324.3,
    "unit": "ms",
    "higher_is_better": false
   },
   {
    "group": "speed",
    "name": "Text",
-   "rustium": 78.0,
+   "rustium": 78.7,
    "blood": 102.9,
    "unit": "ms",
    "higher_is_better": false
@@ -73,24 +73,24 @@
   {
    "group": "speed",
    "name": "Making elements",
-   "rustium": 95.8,
-   "blood": 70.7,
+   "rustium": 93.1,
+   "blood": 70.9,
    "unit": "ms",
    "higher_is_better": false
   },
   {
    "group": "speed",
    "name": "Layout",
-   "rustium": 521.1,
-   "blood": 113.5,
+   "rustium": 450.0,
+   "blood": 109.0,
    "unit": "ms",
    "higher_is_better": false
   },
   {
    "group": "speed",
    "name": "WebAssembly",
-   "rustium": 25.9,
-   "blood": 262.1,
+   "rustium": 25.8,
+   "blood": 259.9,
    "unit": "ms",
    "higher_is_better": false
   },
@@ -185,7 +185,7 @@
   {
    "group": "starting",
    "name": "Open a small page and print it",
-   "rustium": 105,
+   "rustium": 102,
    "blood": 14,
    "unit": "ms",
    "higher_is_better": false
@@ -193,7 +193,7 @@
   {
    "group": "starting",
    "name": "Open a small page and take a picture",
-   "rustium": 109,
+   "rustium": 105,
    "blood": 31,
    "unit": "ms",
    "higher_is_better": false
@@ -201,8 +201,8 @@
   {
    "group": "starting",
    "name": "Memory for a long article",
-   "rustium": 236.9,
-   "blood": 57.8,
+   "rustium": 104.6,
+   "blood": 57.7,
    "unit": "MB",
    "higher_is_better": false
   },

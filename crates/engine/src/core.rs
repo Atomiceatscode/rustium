@@ -2480,6 +2480,11 @@ impl Core {
     fn lay_out(&mut self, fonts: &mut FontContext, size: f32, w: f32, h: f32) {
         self.have_icon();
         self.zoomed = self.styles.zoomed(&self.doc);
+        // A page with this much in it will need one, which saves doing it all twice.
+        if self.layout.is_none() && size > 0.0 && self.page_bars == [0.0; 2] && self.doc.len() > 3000 && matches!(self.styles.overflow.1, Overflow::Visible | Overflow::Auto) {
+            let root = self.doc.document_element().and_then(|r| self.styles.get(r));
+            self.page_bars[0] = root.filter(|r| !r.is_vertical()).map_or(0.0, |r| r.bar_width(size));
+        }
         for pass in 0..5 {
             let images = |u: &str| match u.strip_prefix("frame:") {
                 Some(n) => self.framed.get(&NodeId(n.parse().ok()?)).copied(),
@@ -2982,9 +2987,9 @@ impl Core {
         let end = |i: usize| g.get(i + 1).map_or(long, |g| g.x);
         let i = (0..g.len()).find(|&i| at < end(i)).unwrap_or(g.len() - 1);
         let next = if run.rtl { i.checked_sub(1) } else { Some(i + 1) }.and_then(|i| g.get(i));
-        let next = next.map_or(g[i].at + 1, |g| g.at.max(1));
-        let middle = (g[i].x + end(i)) / 2.0;
-        Some((n, if (at < middle) != run.rtl { g[i].at } else { next }.min(len)))
+        let next = next.map_or(g.at(i).at + 1, |g| g.at.max(1));
+        let middle = (g.at(i).x + end(i)) / 2.0;
+        Some((n, if (at < middle) != run.rtl { g.at(i).at } else { next }.min(len)))
     }
 
     /// The bounding box of every element that has one, in page coordinates and

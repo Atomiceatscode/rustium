@@ -13,7 +13,7 @@ No Chromium, no WebKit, no Gecko, no V8.
 <img alt="Written in Rust" src="https://img.shields.io/badge/rust-stable-2b7350?logo=rust">
 <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-windows-2b7350">
 <a href="docs/CONFORMANCE.md"><img alt="test262 language tests: 99.6%" src="https://img.shields.io/badge/test262_language-99.6%25-5f9e3f"></a>
-<a href="docs/CONFORMANCE.md"><img alt="DOM tests: 99.2%" src="https://img.shields.io/badge/WPT_dom-99.2%25-5f9e3f"></a>
+<a href="docs/CONFORMANCE.md"><img alt="DOM tests: 99.3%" src="https://img.shields.io/badge/WPT_dom-99.3%25-5f9e3f"></a>
 <a href="LICENSE"><img alt="Licence: BSD-3-Clause" src="https://img.shields.io/badge/licence-BSD--3--Clause-2b7350"></a>
 
 [Quick start](#quick-start) ·
@@ -33,7 +33,7 @@ No Chromium, no WebKit, no Gecko, no V8.
 
 ## About
 
-Rustium is a browser engine in Rust that aims to do what Chromium does, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 264,000 lines so far.
+Rustium is a browser engine in Rust that aims to do what Chromium does, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 265,000 lines so far.
 
 It is a young project. It opens and runs many real websites, and it is measured against the same public test suites as every other browser. It is not a finished browser.
 
@@ -132,14 +132,14 @@ Measured against [Blood Browser](https://github.com/context-dot-dev/blood-browse
 
 | | Rustium | Blood Browser |
 | --- | ---: | ---: |
-| Recursive calls | 75 ms | 97 ms |
-| Whole numbers in a loop | 192 ms | 1,052 ms |
-| Fractions in a loop | 37 ms | 436 ms |
-| Typed arrays | 77 ms | 418 ms |
-| Objects | 182 ms | 484 ms |
-| Maps | 256 ms | 344 ms |
-| Text | 78 ms | 103 ms |
-| WebAssembly | 26 ms | 262 ms |
+| Recursive calls | 70 ms | 99 ms |
+| Whole numbers in a loop | 190 ms | 1,020 ms |
+| Fractions in a loop | 32 ms | 423 ms |
+| Typed arrays | 77 ms | 414 ms |
+| Objects | 177 ms | 471 ms |
+| Maps | 247 ms | 324 ms |
+| Text | 79 ms | 103 ms |
+| WebAssembly | 26 ms | 260 ms |
 | Pages drawn correctly (web-platform-tests, css) | 81.5% | 67.2% |
 
 Only Rustium passed these: plays MP4 video, plays WebM video, plays MP3 audio, Web Audio, WebRTC, Video encoding (WebCodecs).
@@ -169,10 +169,10 @@ flowchart LR
 
 | Crate | Lines | What it does |
 | --- | ---: | --- |
-| [`engine`](crates/engine) | 93,600 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
+| [`engine`](crates/engine) | 93,700 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
 | [`js`](crates/js) | 55,400 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
 | [`css`](crates/css) | 30,800 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
-| [`layout`](crates/layout) | 21,700 | Boxes, formatting contexts, line breaking, fonts |
+| [`layout`](crates/layout) | 21,900 | Boxes, formatting contexts, line breaking, fonts |
 | [`paint`](crates/paint) | 14,000 | Rasterizer, compositing, canvas 2D, SVG |
 | [`media`](crates/media) | 10,600 | Containers, codecs, cameras, microphones and other devices |
 | [`net`](crates/net) | 10,000 | HTTP/1.1 to HTTP/3, TLS, cookies, caches, WebSocket, WebTransport |

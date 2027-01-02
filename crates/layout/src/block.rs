@@ -197,7 +197,7 @@ impl Layouter<'_> {
             || b.is_fieldset
             || b.fits_content
             || s.is_scroll_container()
-            || s.containment() != Default::default()
+            || { let c = s.containment(); c.width || c.height || c.layout || c.root }
             || s.is_floating()
             || s.is_out_of_flow()
             || crate::columns::wanted(b).is_some()
@@ -893,7 +893,7 @@ impl Layouter<'_> {
                 (f.x, f.y) = (-shaped.width, baseline - m.ascent);
                 f.kind = FragmentKind::Text(TextRun {
                     ink: shaped.width,
-                    glyphs: shaped.glyphs,
+                    glyphs: (&shaped.glyphs[..]).into(),
                     rtl: ms.text.rtl,
                     font_size: ms.text.font_size,
                     baseline: self.fonts.metrics(&ms.text).ascent,

@@ -245,6 +245,24 @@ impl Tokenizer {
         self.input.extend(preprocess(text));
     }
 
+    /// The characters that come next and are only text. Each would be a token
+    /// of its own.
+    pub fn plain_run(&mut self) -> String {
+        let amp = match self.state {
+            State::Data | State::Rcdata => '&',
+            State::Rawtext | State::ScriptData => '<',
+            _ => return String::new(),
+        };
+        if !self.queue.is_empty() {
+            return String::new();
+        }
+        let end = self.limits.last().map_or(self.input.len(), |&l| l.min(self.input.len()));
+        let rest = self.input.get(self.pos..end).unwrap_or_default();
+        let n = rest.iter().position(|&c| c == '<' || c == amp || c == '\0').unwrap_or(rest.len());
+        self.pos += n;
+        rest[..n].iter().collect()
+    }
+
     /// The next token, or `None` if it takes input that has to wait.
     pub fn poll_token(&mut self) -> Option<Token> {
         loop {

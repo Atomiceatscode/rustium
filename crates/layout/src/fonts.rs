@@ -252,6 +252,7 @@ pub struct FontContext {
     known: QuickMap<KnownKey, (Rc<[Rc<str>]>, Rc<[FaceId]>)>,
     fallback: HashMap<(char, bool, Locale, Option<(Metric, u32)>), Option<FaceId>>,
     shaped: HashMap<(FaceId, u32, u64, String), Rc<ShapedText>>,
+    pub(crate) recent: Vec<crate::recent::Recent>,
     /// Glyphs that ideographs and syllables of the same shape were drawn with.
     square: HashSet<(FaceId, u16)>,
     /// The measures for formulas by font and size.
@@ -429,6 +430,7 @@ impl FontContext {
             fallback: HashMap::default(),
             square: HashSet::default(),
             shaped: HashMap::default(),
+            recent: Vec::new(),
         }
     }
 
@@ -1116,13 +1118,6 @@ impl FontContext {
             extra += gap(p);
         }
         out.width += shaped.width + extra;
-    }
-
-    /// How much closer two characters are than their widths suggest.
-    pub fn kerning(&mut self, a: char, b: char, s: &TextStyle, rtl: Option<bool>) -> f32 {
-        let mut buf = [0; 4];
-        let alone = self.shape_run_to(a.encode_utf8(&mut buf), s, rtl).width + self.shape_run_to(b.encode_utf8(&mut buf), s, rtl).width;
-        self.shape_run_to(&String::from_iter([a, b]), s, rtl).width - alone
     }
 
     fn shape_word(

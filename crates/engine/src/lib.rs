@@ -4,6 +4,7 @@
 mod access;
 mod ahead;
 mod places;
+mod scan;
 mod anchor;
 mod audio;
 mod caret;

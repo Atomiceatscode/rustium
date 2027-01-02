@@ -677,7 +677,7 @@ impl Layouter<'_> {
                 Ink::Sign(sign, x, y) => {
                     let s = ComputedStyle::inherit_from(&s);
                     let (w, h) = (sign.width, sign.ascent + sign.descent);
-                    let run = TextRun { glyphs: sign.glyphs, rtl, font_size: s.text.font_size, ink: w, baseline: sign.ascent, decorations: Vec::new(), marks: None };
+                    let run = TextRun { glyphs: (&sign.glyphs[..]).into(), rtl, font_size: s.text.font_size, ink: w, baseline: sign.ascent, decorations: Vec::new(), marks: None };
                     Fragment { x: turn(x + over, w), y: y - sign.ascent, kind: FragmentKind::Text(run), ..Fragment::new(Rc::new(s), None, w, h) }
                 }
             };
@@ -746,9 +746,9 @@ impl Layouter<'_> {
         for f in &runs {
             let FragmentKind::Text(r) = &f.kind else { continue };
             (from, to) = (from.min(f.x), to.max(f.x + f.w));
-            for g in &r.glyphs {
+            for g in r.glyphs.iter() {
                 count += 1;
-                only = Some(g.clone());
+                only = Some(g);
                 if let Some((a, d)) = self.fonts.glyph_ink(g.face, g.id, g.size) {
                     (up, down) = (up.max(up_to(a - g.y)), down.max((d + g.y).round()));
                 }
@@ -772,7 +772,7 @@ impl Layouter<'_> {
             f.x -= from;
             let base = t.ascent;
             if let (Some(g), FragmentKind::Text(r)) = (sign.take(), &mut f.kind) {
-                r.glyphs = g;
+                r.glyphs = (&g[..]).into();
                 (f.w, r.ink) = (t.width, t.width);
             }
             f.y += base - line;

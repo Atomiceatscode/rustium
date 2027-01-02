@@ -3,6 +3,8 @@
 //! [`layout_document`] produces a tree of positioned [`Fragment`]s. Every
 //! fragment's position is relative to the border box of its parent.
 
+mod glyphs;
+mod recent;
 mod kids;
 mod patch;
 mod again;
@@ -35,6 +37,7 @@ mod turn;
 pub mod woff;
 
 pub use again::{difference, Kept};
+pub use glyphs::Glyphs;
 pub use boxes::{BROKEN, BoxId, BoxKind, BoxNode, BoxTree, Replaced, Shape};
 pub use anchor::is_anchored;
 pub use bidi::{order as visual_order, text_levels};
@@ -58,7 +61,7 @@ use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
-    pub glyphs: Vec<Glyph>,
+    pub glyphs: Glyphs,
     /// Whether it runs to the left.
     pub rtl: bool,
     pub font_size: f32,
@@ -605,6 +608,7 @@ pub fn layout_document(
     turn::turn_page(&mut page, turn, view);
     styles.restore(&mut page);
     let measured = std::mem::take(&mut l.measured);
+    l.fonts.recent = Vec::new();
     drop(l);
     drop(last);
     kept.store(keeps, tree, root, measured, images.seen.take(), doc, all, bars, view, version, same);
@@ -1986,7 +1990,7 @@ impl<'a> Layouter<'a> {
         t.kind = FragmentKind::Text(TextRun {
             ink: shaped.width,
             rtl: b.style.text.rtl,
-            glyphs: shaped.glyphs,
+            glyphs: (&shaped.glyphs[..]).into(),
             font_size: b.style.text.font_size,
             baseline: m.ascent,
             decorations: Vec::new(),

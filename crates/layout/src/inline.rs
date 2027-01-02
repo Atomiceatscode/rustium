@@ -686,8 +686,8 @@ impl Layouter<'_> {
             self.overhang(&mut out);
         }
         let out = Rc::new(out);
-        // A page that has been laid out twice will be again.
-        if self.last.is_some() && !out.iter().any(|s| matches!(s.kind, Kind::Ruby(_) | Kind::RubyEnd(..) | Kind::Marker(..))) {
+        // What has been laid out twice will be again.
+        if b.lined.replace(true) && !out.iter().any(|s| matches!(s.kind, Kind::Ruby(_) | Kind::RubyEnd(..) | Kind::Marker(..))) {
             *b.pieces.borrow_mut() = Some(out.clone());
         }
         self.segments.insert(id, out.clone());
@@ -778,7 +778,18 @@ impl Layouter<'_> {
 
     /// Shapes a word with the spaces after it. Returns the word and the
     /// width of the spaces.
-    fn shape_piece(&mut self, piece: &str, word: usize, around: [Option<char>; 2], s: &TextStyle, rtl: Option<bool>) -> (ShapedText, f32) {
+    fn shape_piece(&mut self, piece: &str, word: usize, around: [Option<char>; 2], s: &Rc<TextStyle>, rtl: Option<bool>) -> (ShapedText, f32) {
+        let plain = around == [None; 2];
+        if let Some(w) = plain.then(|| self.fonts.word(piece, s, rtl)).flatten() {
+            return w;
+        }
+        let out = self.shape_new_piece(piece, word, around, s, rtl);
+        if plain {
+            self.fonts.keep_word(piece, s, rtl, &out);
+        }
+        out
+    }
+    fn shape_new_piece(&mut self, piece: &str, word: usize, around: [Option<char>; 2], s: &TextStyle, rtl: Option<bool>) -> (ShapedText, f32) {
         let mut t = self.fonts.shape_within(piece, around, s, rtl);
         if word == piece.len() {
             return (t, 0.0);
@@ -898,6 +909,8 @@ impl Layouter<'_> {
         let room = std::mem::take(&mut self.room);
         let [mut trims_start, trims_end] = self.trim.filter(|t| t.0 == id).map_or([false; 2], |t| t.1);
         let mut slack = 0.0;
+        // Blocks are put on lines once, and nobody else needs the pieces then.
+        let once = !self.segments.contains_key(&id);
         let mut segs = self.segments(id);
         // The first line has its own boxes, all in one that the others lack.
         let mut first = self.tree.get(id).first_line.clone().map(|f| (std::mem::replace(&mut segs, self.segments(f.container)), f));
@@ -1197,6 +1210,10 @@ impl Layouter<'_> {
         if trims_end || self.clamp_trim && self.clamp == Some(0) {
             out.height = y - slack;
         }
+        if once {
+            self.segments.remove(&id);
+        }
+        shrink(&mut out.children);
         crate::decor::inset_lines(&mut out.children, &starts, &self.decorations, style.text.rtl);
         self.decorations = around;
         if std::mem::take(&mut self.sliced) {
@@ -1914,7 +1931,7 @@ impl Layouter<'_> {
         let mut f = Fragment::new(style.clone(), None, width, m.ascent + m.descent);
         (f.x, f.y) = (if rtl { c.edge - width } else { c.edge }, self.line_baseline - m.ascent);
         f.kind = FragmentKind::Text(TextRun {
-            glyphs: shaped.glyphs.clone(),
+            glyphs: (&shaped.glyphs[..]).into(),
             rtl,
             font_size: style.text.font_size,
             ink: width,
@@ -2365,7 +2382,7 @@ impl Layouter<'_> {
         f.x = x;
         f.y = baseline - m.ascent;
         f.kind = FragmentKind::Text(TextRun {
-            glyphs: shaped.glyphs.clone(),
+            glyphs: (&shaped.glyphs[..]).into(),
             rtl,
             font_size: b.style.text.font_size,
             ink: shaped.width,
@@ -2414,7 +2431,7 @@ impl Cut {
                     let all = &run.glyphs;
                     let mut places = vec![(0, 0.0)];
                     places.extend(all.first().filter(|g| run.rtl && g.x > 0.01).map(|g| (0, g.x)));
-                    places.extend((1..all.len()).filter(|&k| all[k].at != all[k - 1].at).map(|k| (k, all[k].x)));
+                    places.extend((1..all.len()).filter(|&k| all.at(k).at != all.at(k - 1).at).map(|k| (k, all.at(k).x)));
                     places.extend((!run.rtl && run.ink < f.w - 0.01).then_some((all.len(), run.ink)));
                     let n = places.len();
                     places.push((all.len(), f.w));
@@ -2438,11 +2455,7 @@ impl Cut {
                     f.w = at;
                     let cut = |f: &mut Fragment, second: bool| {
                         let FragmentKind::Text(run) = &mut f.kind else { return };
-                        let shift = |all: &mut Vec<Glyph>| {
-                            all.drain(..glyph.min(all.len()));
-                            all.iter_mut().for_each(|g| g.x -= at);
-                        };
-                        if second { shift(&mut run.glyphs) } else { run.glyphs.truncate(glyph) }
+                        if second { run.glyphs.cut_before(glyph, at) } else { run.glyphs.truncate(glyph) }
                         if let Some(m) = &mut run.marks {
                             m.glyphs.retain(|g| (g.x >= at) == second);
                             if second {
@@ -2476,6 +2489,17 @@ enum RubyAlign {
     Center,
     Between,
     Around,
+}
+
+/// Gives back the room that runs of text had to become longer.
+fn shrink(all: &mut crate::Kids) {
+    for f in all.iter_mut() {
+        match &mut f.kind {
+            FragmentKind::Text(run) => run.glyphs.shrink(),
+            FragmentKind::Inline { .. } => shrink(&mut f.children),
+            _ => {}
+        }
+    }
 }
 
 /// Whether there is only text in a box.
