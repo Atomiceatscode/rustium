@@ -10,12 +10,12 @@ repository.workspace = true
 rustium-dom.workspace = true
 rustium-css.workspace = true
 rustium-gate.workspace = true
-fontdb = "0.23"
+fontdb = "0.24"
 rustybuzz = "0.20"
 # Fonts with many axes need more room than there is by default.
 ttf-parser = { version = "0.25", features = ["gvar-alloc"] }
 flate2 = "1"
-brotli = "8"
+brotli = "9"
 hypher = "0.1"
 unicode-bidi = "0.3"
 unicode-linebreak = "0.1"
